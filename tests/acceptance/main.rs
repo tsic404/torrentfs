@@ -29,11 +29,16 @@
 mod common;
 mod seed_peer;
 mod stats_support;
-
 mod test_tc_cache_01;
 mod test_tc_cache_03;
 mod test_tc_cache_04;
 mod test_tc_cache_05;
+mod test_tc_cache_06;
+mod test_tc_cache_07;
+mod test_tc_cache_08;
+mod test_tc_cache_09;
+mod test_tc_cache_10;
+mod test_tc_cache_11;
 mod test_tc_config_01;
 mod test_tc_config_02;
 mod test_tc_config_03;
@@ -41,6 +46,8 @@ mod test_tc_config_04;
 mod test_tc_config_05;
 mod test_tc_config_06;
 mod test_tc_config_07;
+mod test_tc_config_08;
+mod test_tc_config_09;
 mod test_tc_ingest_02;
 mod test_tc_ingest_03;
 mod test_tc_ingest_04;
@@ -73,12 +80,15 @@ mod test_tc_rofs_03;
 mod test_tc_seeding_01;
 mod test_tc_seeding_02;
 mod test_tc_seeding_03;
+mod test_tc_seeding_04;
 mod test_tc_stats_03;
 mod test_tc_stats_04;
 mod test_tc_stats_05;
 mod test_tc_stats_06;
 mod test_tc_stats_07;
 mod test_tc_stats_08;
+mod wire_peer;
+
 
 /// The TC ids this suite carries: every id `docs/03-acceptance.md` fixes.
 /// Sorted; the validation test below pins the count so a design id cannot
@@ -89,6 +99,12 @@ pub const TC_IDS: &[&str] = &[
     "TC-cache-03",
     "TC-cache-04",
     "TC-cache-05",
+    "TC-cache-06",
+    "TC-cache-07",
+    "TC-cache-08",
+    "TC-cache-09",
+    "TC-cache-10",
+    "TC-cache-11",
     "TC-config-01",
     "TC-config-02",
     "TC-config-03",
@@ -96,6 +112,8 @@ pub const TC_IDS: &[&str] = &[
     "TC-config-05",
     "TC-config-06",
     "TC-config-07",
+    "TC-config-08",
+    "TC-config-09",
     "TC-container-01",
     "TC-container-02",
     "TC-container-03",
@@ -140,6 +158,7 @@ pub const TC_IDS: &[&str] = &[
     "TC-seeding-01",
     "TC-seeding-02",
     "TC-seeding-03",
+    "TC-seeding-04",
     "TC-stats-01",
     "TC-stats-02",
     "TC-stats-03",
@@ -162,6 +181,12 @@ pub const LANDED: &[&str] = &[
     test_tc_cache_03::TC_ID,
     test_tc_cache_04::TC_ID,
     test_tc_cache_05::TC_ID,
+    test_tc_cache_06::TC_ID,
+    test_tc_cache_07::TC_ID,
+    test_tc_cache_08::TC_ID,
+    test_tc_cache_09::TC_ID,
+    test_tc_cache_10::TC_ID,
+    test_tc_cache_11::TC_ID,
     test_tc_config_01::TC_ID,
     test_tc_config_02::TC_ID,
     test_tc_config_03::TC_ID,
@@ -169,6 +194,8 @@ pub const LANDED: &[&str] = &[
     test_tc_config_05::TC_ID,
     test_tc_config_06::TC_ID,
     test_tc_config_07::TC_ID,
+    test_tc_config_08::TC_ID,
+    test_tc_config_09::TC_ID,
     test_tc_ingest_02::TC_ID,
     test_tc_ingest_03::TC_ID,
     test_tc_ingest_04::TC_ID,
@@ -201,6 +228,7 @@ pub const LANDED: &[&str] = &[
     test_tc_seeding_01::TC_ID,
     test_tc_seeding_02::TC_ID,
     test_tc_seeding_03::TC_ID,
+    test_tc_seeding_04::TC_ID,
     test_tc_stats_03::TC_ID,
     test_tc_stats_04::TC_ID,
     test_tc_stats_05::TC_ID,
@@ -256,7 +284,7 @@ mod registry_tests {
     /// sorted listing).  A missing id means the suite silently dropped a
     /// design TC — exactly what QA reports as missing-test-evidence.
     ///
-    /// `docs/03-acceptance.md` fixes 64 ids and all of them are carried here.
+    /// `docs/03-acceptance.md` fixes 73 ids and all of them are carried here.
     /// The count is pinned so a design TC cannot disappear without a
     /// deliberate edit.
     #[test]
@@ -269,7 +297,7 @@ mod registry_tests {
             TC_IDS.len(),
             "TC_IDS must not contain duplicates"
         );
-        assert_eq!(ids.len(), 64, "the suite must carry its 64 design TC ids");
+        assert_eq!(ids.len(), 73, "the suite must carry its 73 design TC ids");
         assert!(
             ids.iter().all(|id| id.starts_with("TC-")),
             "every id must carry the TC- prefix"

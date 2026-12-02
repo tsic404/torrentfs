@@ -4,8 +4,8 @@
 //!
 //! - A restart that finds a full-length staging file (the last block arrived
 //!   before the process stopped) must not declare that piece complete, even
-//!   when hash checks are disabled and the restart scan is what builds the
-//!   piece bitmap.
+//!   when the configuration asked for `disable_hash_checks = true` (which is
+//!   downgraded to `false`, so the full check runs).
 //! - While a piece is still being written, the final piece name never exists
 //!   at a partial length.
 
@@ -62,8 +62,9 @@ fn wait_for_piece_check(handle: &torrentfs::TorrentHandle) {
 }
 
 /// A crash after the last block of a piece landed first leaves a full-length
-/// sparse staging file. With hash checks disabled the restart scan is the only
-/// thing that decides what the cache contains, so it must ignore that file.
+/// sparse staging file. An explicit `true` is downgraded, so the restart full
+/// check decides what the cache contains; it must ignore that file and keep
+/// only the published piece.
 #[test]
 fn staged_half_piece_is_not_declared_complete_after_restart() {
     let _guard = acquire_session_lock();
@@ -102,6 +103,8 @@ fn staged_half_piece_is_not_declared_complete_after_restart() {
     .expect("write published piece");
 
     let mut config = quiet_config();
+    // Explicit `true` is downgraded to `false`: the restart runs the full
+    // check, and only published piece files may survive it.
     config.misc.disable_hash_checks = Some(true);
     let mut session =
         Session::new_with_custom_storage(&config, &pieces_root).expect("create session");
