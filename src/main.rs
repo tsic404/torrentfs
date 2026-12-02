@@ -931,7 +931,10 @@ fn main() {
             .as_ref()
             .expect("config-check requires --config");
         match TorrentfsConfig::from_file(path) {
-            Ok(_) => {
+            Ok(cfg) => {
+                if let Some(notice) = cfg.disable_hash_checks_downgrade_notice() {
+                    warn!("{notice}");
+                }
                 info!("Configuration file {:?} is valid", path);
                 std::process::exit(0);
             }
@@ -957,6 +960,11 @@ fn main() {
         },
         None => TorrentfsConfig::default_config(),
     };
+    // Said once at startup, from the loaded config rather than from a session:
+    // every session this process creates shares the same downgraded value.
+    if let Some(notice) = config.disable_hash_checks_downgrade_notice() {
+        warn!("{notice}");
+    }
 
     // Early check: /dev/fuse must exist for FUSE mounts to work.
     // On rootless containers this is the most common failure point.

@@ -2,8 +2,9 @@
 //! `fsync` may return an I/O error and the final `rename` may fail when the
 //! cache directory disappeared. The last block's write completion must carry
 //! that error. Reporting success leaves libtorrent believing the piece is on
-//! disk; with `disable_hash_checks` it then marks the piece complete and seeds
-//! a file that was never published.
+//! disk and seeds a file that was never published. An explicit
+//! `misc.disable_hash_checks = true` is downgraded to `false`, so it cannot
+//! reopen that shortcut.
 //!
 //! The fixture stalls the first block while holding the per-torrent read lock,
 //! removes the cache directory, then releases the write. The publish rename
@@ -114,12 +115,13 @@ fn run_failed_publish(disable_hash_checks: bool) {
             .unwrap_or(false)
     });
     assert!(staged, "the first block was never staged");
-    // With hash checks disabled, libtorrent marks the piece available as soon
-    // as every block is submitted, before the write completion can report a
-    // publish failure (`torrent::verify_piece` short-circuits). Record that
-    // optimistic flag so the assertions below can distinguish it from a
-    // published piece.
-    let have_while_staged = handle.have_piece(0);
+    // Even the explicitly requested `true` is downgraded: libtorrent must not
+    // mark a staged piece available before the write completion reports the
+    // publish result.
+    assert!(
+        !handle.have_piece(0),
+        "libtorrent declared a staged piece available before publication"
+    );
 
     // Remove the cache directory, then replace its root with a regular file so
     // libtorrent's retries cannot recreate it.
@@ -162,22 +164,11 @@ fn run_failed_publish(disable_hash_checks: bool) {
         failed.write_completion_errors >= failed.write_completion_errors_delivered,
         "the write completion reported success even though publishing failed"
     );
-    if disable_hash_checks {
-        // `have_piece` is not a publication signal on this path: it is set
-        // optimistically before the publish result exists. The final file and
-        // marker are the observables that matter, and neither may appear.
-        assert!(
-            have_while_staged,
-            "expected libtorrent's optimistic have flag while the block was \
-             still staged with hash checks disabled"
-        );
-    } else {
-        assert!(
-            !handle.have_piece(0),
-            "libtorrent declared the piece available although publishing \
-             failed (disable_hash_checks={disable_hash_checks})"
-        );
-    }
+    assert!(
+        !handle.have_piece(0),
+        "libtorrent declared the piece available although publishing \
+         failed (disable_hash_checks={disable_hash_checks})"
+    );
     assert!(
         !piece_dir.join(format!("{info_hash_hex}:piece:0")).exists(),
         "a final piece file exists even though publishing failed"
@@ -207,7 +198,7 @@ fn run_failed_publish(disable_hash_checks: bool) {
 }
 
 #[test]
-fn failed_publish_with_disabled_checks_never_publishes_a_piece() {
+fn failed_publish_with_downgraded_true_never_publishes_a_piece() {
     run_failed_publish(true);
 }
 

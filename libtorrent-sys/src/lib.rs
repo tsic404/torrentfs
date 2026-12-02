@@ -10,6 +10,72 @@
 include!("defines.rs");
 include!("bindings.rs");
 
+/// Fault injection for the piece publication acceptance carriers.
+///
+/// The C++ side keeps a per-info-hash fault that the next matching disk
+/// operation consumes; it is deliberately not part of the generated header
+/// surface because only tests call it. Each kind fails exactly one operation.
+pub mod fault {
+    use std::os::raw::{c_char, c_int};
+
+    /// A block write fails before the piece is staged.
+    pub const WRITE: c_int = 1;
+    /// The piece's single fsync fails after every block landed.
+    pub const FSYNC: c_int = 2;
+    /// The final publish rename fails.
+    pub const RENAME: c_int = 3;
+
+    extern "C" {
+        fn lt_disk_io_inject_fault(info_hash_hex: *const c_char, kind: c_int);
+    }
+    extern "C" {
+        fn lt_disk_io_piece_publish_failed(info_hash_hex: *const c_char, piece: c_int) -> c_int;
+    }
+
+    /// Whether the last write completion of `piece_index` in this torrent
+    /// reported a publication failure that no later publish has cleared.
+    pub fn piece_publish_failed(info_hash_hex: &str, piece_index: i32) -> bool {
+        let hash = std::ffi::CString::new(info_hash_hex).expect("info hash without NUL");
+        // SAFETY: `hash` outlives the call; both sides only read the string.
+        unsafe { lt_disk_io_piece_publish_failed(hash.as_ptr(), piece_index) != 0 }
+    }
+
+    extern "C" {
+        fn lt_disk_io_any_piece_publish_failed(info_hash_hex: *const c_char) -> c_int;
+    }
+
+    /// Whether this torrent has any piece whose publication failure has not
+    /// been cleared yet. Such a failure pauses libtorrent on the disk error,
+    /// which also drops the swarm; callers resume it so the pieces that are
+    /// still fetchable stay reachable.
+    pub fn any_piece_publish_failed(info_hash_hex: &str) -> bool {
+        let hash = std::ffi::CString::new(info_hash_hex).expect("info hash without NUL");
+        // SAFETY: `hash` outlives the call; both sides only read the string.
+        unsafe { lt_disk_io_any_piece_publish_failed(hash.as_ptr()) != 0 }
+    }
+
+    extern "C" {
+        fn lt_disk_io_clear_piece_failure(info_hash_hex: *const c_char, piece: c_int);
+    }
+
+    /// Forget the failure record for one piece so the next read may trigger a
+    /// fresh attempt. Completion stays unavailable until a publish succeeds.
+    pub fn clear_piece_publish_failed(info_hash_hex: &str, piece_index: i32) {
+        let hash = std::ffi::CString::new(info_hash_hex).expect("info hash without NUL");
+        // SAFETY: `hash` outlives the call; the C side copies the key.
+        unsafe { lt_disk_io_clear_piece_failure(hash.as_ptr(), piece_index) };
+    }
+
+    /// Make the next disk operation of `kind` on this torrent fail.
+    ///
+    /// # Panics
+    /// If `info_hash_hex` contains an interior NUL.
+    pub fn inject(info_hash_hex: &str, kind: c_int) {
+        let hash = std::ffi::CString::new(info_hash_hex).expect("info hash without NUL");
+        // SAFETY: `hash` outlives the call and the C side copies the key.
+        unsafe { lt_disk_io_inject_fault(hash.as_ptr(), kind) };
+    }
+}
 pub use defines::*;
 
 // Compile-time version assertions: each pinned version string must encode to the

@@ -343,8 +343,30 @@ impl TorrentfsConfig {
         self.alert.write_json(&mut map);
         self.performance.write_json(&mut map);
         self.misc.write_json(&mut map);
+        // An explicit `true` is legal but never reaches libtorrent: the key
+        // stays boolean, and the effective value is `false` so engine hash
+        // checks keep running and a piece is only declared complete after its
+        // publication. Unset keeps the key off the wire; explicit `false`
+        // passes through unchanged.
+        if self.misc.disable_hash_checks == Some(true) {
+            map.insert(
+                "disable_hash_checks".to_string(),
+                serde_json::Value::Bool(false),
+            );
+        }
 
         serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// The one-line notice the CLI prints when the configuration requests
+    /// `misc.disable_hash_checks = true`: the requested value, the effective
+    /// value, and why they differ. `None` for unset and explicit `false`.
+    pub fn disable_hash_checks_downgrade_notice(&self) -> Option<&'static str> {
+        (self.misc.disable_hash_checks == Some(true)).then_some(
+            "misc.disable_hash_checks: requested value true, effective value false — \
+             pieces are announced complete only after publication and libtorrent \
+             engine hash checks stay enabled",
+        )
     }
 }
 

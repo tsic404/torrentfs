@@ -1617,6 +1617,9 @@ struct PendingRead {
     /// `.stats` reports one continuous wait per read instead of restarting the
     /// clock at every peer-wait → piece-wait switch.
     waiting_since: Instant,
+    /// Last time this read resumed the torrent while it sat in a settling
+    /// state; see [`EngineState::kick_paused_settling`].
+    settle_kick_at: Instant,
 }
 
 impl PendingRead {
@@ -1649,6 +1652,7 @@ impl PendingRead {
             stale_blockers: Vec::new(),
             saw_checking: false,
             reader_id: None,
+            settle_kick_at: now,
             waiting_since: now,
         }
     }
@@ -2118,6 +2122,18 @@ impl EngineState {
             }
         };
 
+        // A publication failure anywhere in this torrent pauses libtorrent on
+        // the disk error it delivered, which also drops the swarm: unrelated
+        // reads then find no peer and wait out their whole window. Keep the
+        // torrent running — the failed piece stays unavailable (C-5.5.4) while
+        // everything else is still fetched on demand (C-5.5.5).
+        if libtorrent_sys::fault::any_piece_publish_failed(&prepared.info_hash) {
+            if let Some(handle) = self.handles.get(&prepared.info_hash) {
+                handle.clear_error();
+                handle.resume();
+            }
+        }
+
         let mut read = PendingRead::new(prepared, reply);
         if is_settling_state(read.status.state) {
             // Wait for the torrent to finish checking/allocating first: both
@@ -2314,7 +2330,16 @@ impl EngineState {
         let recheck_started = self
             .handles
             .get(&read.info_hash)
-            .map(|h| h.force_recheck())
+            .map(|h| {
+                // A disk error (a failed publish, or a failed serve) leaves
+                // libtorrent paused on that error. `force_recheck` clears the
+                // error but not the pause, and a paused torrent never starts
+                // the check it queues: it would sit in `CheckingFiles` until
+                // the read window elapses. Resume first so the check can run.
+                h.clear_error();
+                h.resume();
+                h.force_recheck()
+            })
             .unwrap_or(false);
         if !recheck_started {
             tracing::warn!(
@@ -2611,12 +2636,46 @@ impl EngineState {
         if !self.handles.contains_key(&read.info_hash) {
             return Some(Err(Self::missing()));
         }
+
+        // A known-failed piece outranks every wait. Its data is unavailable
+        // until a later publish succeeds (C-5.5.4, C-5.5.7), so the read must
+        // answer with the piece error that becomes `EIO` instead of spending a
+        // state or swarm window that would surface as a discovery timeout —
+        // and the torrent is paused on the disk error a failed publish left
+        // behind, so the wait would never finish on its own.
+        if let Some(piece_idx) = (read.start_piece..=read.end_piece)
+            .find(|&piece| libtorrent_sys::fault::piece_publish_failed(&read.info_hash, piece))
+        {
+            return Some(self.answer_failed_piece(read, piece_idx));
+        }
         match read.phase {
             ReadPhase::WaitState => self.poll_wait_state(read),
             ReadPhase::Recheck => self.poll_recheck(read),
             ReadPhase::PeerWait => self.poll_peer_wait(read),
             ReadPhase::PieceWait => self.poll_piece_wait(read),
         }
+    }
+
+    /// Answer a read blocked on a piece whose publication failed: drop the
+    /// torrent error left by the disk write and resume it, so a later read on
+    /// this mount can fetch the piece again (C-5.5.5), forget the failure
+    /// record so that read may trigger a fresh attempt, and report the piece
+    /// error. Completion itself is restored only by a successful publish.
+    fn answer_failed_piece(
+        &mut self,
+        read: &PendingRead,
+        piece_idx: i32,
+    ) -> TorrentResult<Vec<u8>> {
+        if let Some(handle) = self.handles.get(&read.info_hash) {
+            handle.clear_error();
+            handle.resume();
+            let _ = handle.force_reannounce();
+        }
+        libtorrent_sys::fault::clear_piece_publish_failed(&read.info_hash, piece_idx);
+        Err(TorrentError::PieceNotReady(format!(
+            "piece {} failed to publish; unavailable until a later publish succeeds",
+            piece_idx
+        )))
     }
 
     /// Poll a read waiting for the torrent to leave a checking/allocating
@@ -2640,6 +2699,7 @@ impl EngineState {
                 let is_settling = is_settling_state(s.state);
                 read.status = s;
                 if is_settling {
+                    self.kick_paused_settling(read);
                     None
                 } else {
                     self.after_settling(read)
@@ -2649,6 +2709,24 @@ impl EngineState {
             // wait loop did.
             _ => None,
         }
+    }
+
+    /// Resume a torrent that libtorrent paused while it sits in a settling
+    /// state. `force_recheck` clears the error but not a pause that lands after
+    /// its check is queued (a second failed publish, for example), and these
+    /// handles are added without automatic management, so nothing else would
+    /// ever start the queued check: the torrent would report `CheckingFiles`
+    /// until the read window elapses on every attempt. Throttled because the
+    /// engine polls parked reads far faster than libtorrent needs.
+    fn kick_paused_settling(&self, read: &mut PendingRead) {
+        const KICK_INTERVAL: Duration = Duration::from_millis(250);
+        if read.settle_kick_at.elapsed() < KICK_INTERVAL {
+            return;
+        }
+        if let Some(handle) = self.handles.get(&read.info_hash) {
+            handle.resume();
+        }
+        read.settle_kick_at = Instant::now();
     }
 
     /// Poll a read waiting for a `force_recheck` to finish.  Falls through to
@@ -2675,6 +2753,7 @@ impl EngineState {
             Some(Ok(s)) => {
                 if is_settling_state(s.state) {
                     read.saw_checking = true;
+                    self.kick_paused_settling(read);
                     None
                 } else if read.saw_checking {
                     // We observed the checking state and it has now ended — the
@@ -2935,6 +3014,14 @@ impl EngineState {
                 // stale-bit recheck.
                 read.current_piece += 1;
                 continue;
+            }
+
+            // A piece whose publication failed is not available until a later
+            // publish succeeds (C-5.5.4, C-5.5.7). Waiting out the window
+            // would map a known-failed piece to the discovery timeout; return
+            // the piece error immediately so the FUSE layer answers `EIO`.
+            if libtorrent_sys::fault::piece_publish_failed(&read.info_hash, piece_idx) {
+                return Some(self.answer_failed_piece(read, piece_idx));
             }
             if stale {
                 // The bit is set but the file is gone.  A recheck clears the

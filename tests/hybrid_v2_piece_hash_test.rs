@@ -439,8 +439,8 @@ fn hybrid_short_file_pieces_download_from_an_empty_cache() {
 /// A v1-only torrent whose files are aligned with explicit pad files. The
 /// pad-only blocks are never requested, so completion must be decided by the
 /// payload geometry and the pad tail must be zero-filled before publishing.
-/// Runs with hash checks disabled too: there the piece must still be
-/// published before libtorrent can declare it available.
+/// Runs with the key unset and with an explicit `true` too; `true` is
+/// downgraded to `false`, so the published piece is still hash-checked.
 fn run_v1_pad_download(disable_hash_checks: bool) {
     let _guard = acquire_session_lock();
     let tracker = MiniTracker::start();
@@ -519,6 +519,6 @@ fn v1_pieces_with_alignment_pads_download_from_an_empty_cache() {
 }
 
 #[test]
-fn v1_pieces_with_alignment_pads_publish_with_hash_checks_disabled() {
+fn v1_pieces_with_alignment_pads_publish_when_true_is_downgraded() {
     run_v1_pad_download(true);
 }

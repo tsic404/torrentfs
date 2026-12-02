@@ -292,6 +292,26 @@ impl TorrentHandle {
         unsafe { libtorrent_sys::lt_torrent_handle_is_valid(self.inner) != 0 }
     }
 
+    /// Clear a torrent-level error such as the disk error libtorrent raises
+    /// after a failed piece write. Needed so the same mount can retry the
+    /// piece instead of staying stopped.
+    pub fn clear_error(&self) {
+        extern "C" {
+            fn lt_torrent_handle_clear_error(handle: libtorrent_sys::lt_torrent_handle_t);
+        }
+        // SAFETY: the handle is owned by this wrapper and still valid here.
+        unsafe { lt_torrent_handle_clear_error(self.inner) };
+    }
+
+    /// Resume a torrent that libtorrent stopped on an error.
+    pub fn resume(&self) {
+        extern "C" {
+            fn lt_torrent_handle_resume(handle: libtorrent_sys::lt_torrent_handle_t);
+        }
+        // SAFETY: the handle is owned by this wrapper and still valid here.
+        unsafe { lt_torrent_handle_resume(self.inner) };
+    }
+
     pub fn status(&self) -> TorrentResult<TorrentStatus> {
         let mut state: i32 = 0;
         let mut progress: f32 = 0.0;

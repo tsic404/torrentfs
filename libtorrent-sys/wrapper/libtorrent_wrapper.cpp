@@ -208,6 +208,82 @@ static std::shared_ptr<std::shared_mutex> find_piece_lock(const std::string& inf
     return it->second;
 }
 
+// Fault injection for the acceptance carriers of the piece publication
+// contract: write, fsync and the final rename each have to fail on demand and
+// the failure has to reach libtorrent. Scoped to one info hash and consumed by
+// the first matching operation, so the diagnostics do not leak between tests
+// that share a process. Kinds: 1 = write, 2 = fsync, 3 = rename.
+static std::mutex g_disk_fault_mutex;
+static std::unordered_map<std::string, int> g_disk_faults;
+
+extern "C" void lt_disk_io_inject_fault(const char* info_hash_hex, int kind) {
+    if (!info_hash_hex) return;
+    std::lock_guard<std::mutex> lock(g_disk_fault_mutex);
+    g_disk_faults[info_hash_hex] = kind;
+}
+
+static bool consume_disk_fault(std::string const& info_hash_hex, int kind) {
+    std::lock_guard<std::mutex> lock(g_disk_fault_mutex);
+    auto it = g_disk_faults.find(info_hash_hex);
+    if (it == g_disk_faults.end() || it->second != kind) return false;
+    g_disk_faults.erase(it);
+    return true;
+}
+
+// Pieces whose last write completion reported a publication failure. The
+// contract keeps a failed piece unavailable until a later publish succeeds, so
+// the read path may not wait out its window on such a piece: it needs the
+// immediate "piece failed" answer that becomes `EIO`. A successful publish of
+// the piece erases the record.
+static std::mutex g_piece_failure_mutex;
+static std::unordered_map<std::string, std::set<int>> g_failed_pieces;
+
+static void mark_piece_failed(std::string const& info_hash_hex, int piece_index) {
+    std::lock_guard<std::mutex> lock(g_piece_failure_mutex);
+    g_failed_pieces[info_hash_hex].insert(piece_index);
+}
+
+static void mark_piece_published(std::string const& info_hash_hex, int piece_index) {
+    std::lock_guard<std::mutex> lock(g_piece_failure_mutex);
+    auto it = g_failed_pieces.find(info_hash_hex);
+    if (it != g_failed_pieces.end()) it->second.erase(piece_index);
+}
+
+extern "C" int lt_disk_io_piece_publish_failed(const char* info_hash_hex,
+    int piece_index)
+{
+    if (!info_hash_hex) return 0;
+    std::lock_guard<std::mutex> lock(g_piece_failure_mutex);
+    auto it = g_failed_pieces.find(info_hash_hex);
+    if (it == g_failed_pieces.end()) return 0;
+    return it->second.count(piece_index) > 0 ? 1 : 0;
+}
+
+// Whether any piece of this torrent has an uncleared publication failure. A
+// failure pauses the torrent on the disk error libtorrent raises, which also
+// disconnects the swarm; the read path uses this to keep the torrent running
+// for the pieces that are still fetchable (C-5.5.5).
+extern "C" int lt_disk_io_any_piece_publish_failed(const char* info_hash_hex)
+{
+    if (!info_hash_hex) return 0;
+    std::lock_guard<std::mutex> lock(g_piece_failure_mutex);
+    auto it = g_failed_pieces.find(info_hash_hex);
+    return it != g_failed_pieces.end() && !it->second.empty() ? 1 : 0;
+}
+
+// Drop the failure record for one piece. Called when a read has answered the
+// failed piece with the piece error: the demand that triggered the read must
+// be able to re-request the piece, and a still-broken publish path marks it
+// again. Completion itself is restored only by a successful publish.
+extern "C" void lt_disk_io_clear_piece_failure(const char* info_hash_hex,
+    int piece_index)
+{
+    if (!info_hash_hex) return;
+    std::lock_guard<std::mutex> lock(g_piece_failure_mutex);
+    auto it = g_failed_pieces.find(info_hash_hex);
+    if (it != g_failed_pieces.end()) it->second.erase(piece_index);
+}
+
 struct lt_error {
     std::string message;
     int code;
@@ -2205,6 +2281,18 @@ public:
         return ok;
     }
 
+    // A storage failure before a block reaches the staging file (the
+    // per-torrent directory cannot be created, or the staging descriptor
+    // cannot be opened) leaves the piece unpublishable just as a failed
+    // fsync or rename does. Record it so the read path answers the piece
+    // with EIO at once and a retry can clear the disk error libtorrent
+    // raises (C-5.5.3, C-5.5.5, C-5.5.7). Every caller fails the block's
+    // write completion, so the helper returns false.
+    bool fail_storage_piece(int piece_index) {
+        mark_piece_failed(m_info_hash_hex, piece_index);
+        return false;
+    }
+
     // One 16 KiB block of a piece. Blocks are written to the piece's staging
     // path, never to the published piece path: a crash can leave a full-length
     // sparse staging file, but the restart scan only accepts published piece
@@ -2222,17 +2310,21 @@ public:
             || static_cast<int64_t>(offset) + size > extent) {
             return false;
         }
+        if (consume_disk_fault(m_info_hash_hex, 1)) {
+            mark_piece_failed(m_info_hash_hex, piece_index);
+            return false;
+        }
 
         auto state_it = m_write_states.find(piece_index);
         if (state_it == m_write_states.end()) {
             if (!ensure_dir_recursive(pieces_dir())) {
                 fprintf(stderr, "[DIAG] write_block: ensure_dir_recursive failed for %s\n",
                         pieces_dir().c_str());
-                return false;
+                return fail_storage_piece(piece_index);
             }
             int const fd = ::open(piece_staging_path(piece_index).c_str(),
                 O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (fd < 0) return false;
+            if (fd < 0) return fail_storage_piece(piece_index);
             PieceWriteState state;
             state.fd = fd;
             // Only blocks that carry payload are requested. A hybrid piece
@@ -2241,7 +2333,8 @@ public:
             int64_t const payload = expected_payload_size(piece_index);
             if (payload <= 0) {
                 ::close(fd);
-                return false;
+                ::unlink(piece_staging_path(piece_index).c_str());
+                return fail_storage_piece(piece_index);
             }
             size_t const block_count = static_cast<size_t>(
                 (payload + kDiskBlockSize - 1) / kDiskBlockSize);
@@ -2260,6 +2353,7 @@ public:
                 ::close(state.fd);
                 m_write_states.erase(state_it);
                 ::unlink(piece_staging_path(piece_index).c_str());
+                mark_piece_failed(m_info_hash_hex, piece_index);
                 return false;
             }
         }
@@ -2312,8 +2406,16 @@ public:
     bool has_piece(int piece_index) {
         disk_io_note_call();
         std::string path = piece_path(piece_index);
-        std::ifstream file(path, std::ios::binary);
-        return file.is_open();
+        // A published piece is a regular file of exactly the layout's piece
+        // length (the short tail included). Anything else at that path — a
+        // directory left where the piece was blocked, a truncated file — can
+        // never serve the piece. Reporting it as present makes libtorrent
+        // hash it, count the mismatch as corruption and blame the peer that
+        // supplied it, while the piece is never re-downloaded.
+        struct stat st;
+        if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        int64_t const expected = expected_write_extent(piece_index);
+        return expected > 0 && static_cast<int64_t>(st.st_size) == expected;
     }
 
     // Size libtorrent will write for this piece, from the torrent layout. The
@@ -2363,14 +2465,17 @@ public:
         return payload_end - piece_start;
     }
 
-    // On-disk size; -1 when the file is missing. The hash paths use this to
+    // On-disk size; -1 when the path is not a regular file (missing, or a
+    // directory left where a publish was blocked). The hash paths use this to
     // distinguish an absent piece from a present one.
     int64_t piece_size(int piece_index) {
         disk_io_note_call();
-        std::string path = piece_path(piece_index);
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
-        if (!file.is_open()) return -1;
-        return static_cast<int64_t>(file.tellg());
+        struct stat st;
+        if (::stat(piece_path(piece_index).c_str(), &st) != 0
+            || !S_ISREG(st.st_mode)) {
+            return -1;
+        }
+        return static_cast<int64_t>(st.st_size);
     }
 
     lt::sha1_hash hash_piece(int piece_index, int piece_size) {
@@ -2414,19 +2519,28 @@ public:
         return result;
     }
 
-    // Read the full raw piece data into a vector. Returns empty vector if the
-    // piece file does not exist or is empty. Needed so that async_hash can
-    // compute SHA256 sub-range hashes for v2 blocks in hybrid torrents.
+    // Read the full raw piece data into a vector. Needed so that async_hash can
+    // compute SHA256 sub-range hashes for v2 blocks in hybrid torrents. Only a
+    // regular file of exactly the piece's length is the piece: a directory
+    // left where a publish was blocked, or a truncated file, reads as empty.
+    // The length comes from `stat`, never from `tellg()` on a stream that may
+    // have opened a non-regular file and reported a size no allocation serves.
     std::vector<char> read_piece_data(int piece_index) {
         disk_io_note_call();
         std::string path = piece_path(piece_index);
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        struct stat st;
+        if (::stat(path.c_str(), &st) != 0
+            || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            return {};
+        }
+        int64_t const limit = expected_write_extent(piece_index);
+        if (limit <= 0 || static_cast<int64_t>(st.st_size) > limit) {
+            return {};
+        }
+        std::ifstream file(path, std::ios::binary);
         if (!file.is_open()) return {};
-        std::streamsize sz = file.tellg();
-        if (sz <= 0) return {};
-        file.seekg(0);
-        std::vector<char> data(sz);
-        file.read(data.data(), sz);
+        std::vector<char> data(static_cast<size_t>(st.st_size));
+        file.read(data.data(), static_cast<std::streamsize>(data.size()));
         if (!file) return {};
         return data;
     }
@@ -2482,28 +2596,48 @@ private:
                 ::close(fd);
                 ::unlink(piece_staging_path(piece_index).c_str());
                 g_piece_publish_failures.fetch_add(1, std::memory_order_relaxed);
+                mark_piece_failed(m_info_hash_hex, piece_index);
                 return false;
             }
         }
         std::string const staging = piece_staging_path(piece_index);
+        if (consume_disk_fault(m_info_hash_hex, 2)) {
+            TORRENTFS_DIAG("[DIAG] injected fsync failure for piece %d\n", piece_index);
+            ::close(fd);
+            ::unlink(staging.c_str());
+            mark_piece_failed(m_info_hash_hex, piece_index);
+            g_piece_publish_failures.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         if (::fsync(fd) != 0) {
             TORRENTFS_DIAG("[DIAG] fsync failed for piece %d: %s\n",
                     piece_index, strerror(errno));
             ::close(fd);
             ::unlink(staging.c_str());
             g_piece_publish_failures.fetch_add(1, std::memory_order_relaxed);
+            mark_piece_failed(m_info_hash_hex, piece_index);
             return false;
         }
         g_disk_piece_fsyncs.fetch_add(1, std::memory_order_relaxed);
         ::close(fd);
-
+        if (consume_disk_fault(m_info_hash_hex, 3)) {
+            TORRENTFS_DIAG("[DIAG] injected publish rename failure for piece %d\n",
+                    piece_index);
+            ::unlink(staging.c_str());
+            mark_piece_failed(m_info_hash_hex, piece_index);
+            g_piece_publish_failures.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         if (::rename(staging.c_str(), piece_path(piece_index).c_str()) != 0) {
             fprintf(stderr, "[DIAG] publish rename failed for %s: %s\n",
                     staging.c_str(), strerror(errno));
             ::unlink(staging.c_str());
+            mark_piece_failed(m_info_hash_hex, piece_index);
             g_piece_publish_failures.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+
+        mark_piece_published(m_info_hash_hex, piece_index);
 
         // The marker is deliberately not fsynced: one fsync per piece is the
         // durability point for the data, and the marker only has to be
@@ -3646,6 +3780,30 @@ int lt_torrent_handle_force_reannounce(lt_torrent_handle_t handle) {
         return -1;
     }
     LT_FFI_TAIL(nullptr, -1)
+}
+
+// Clear a torrent-level error (for example a disk write error that libtorrent
+// turned into a stopped torrent) and resume it. The read path calls these when
+// it has to retry a piece whose publication failed: the failure must not leave
+// the same mount unable to fetch the piece again.
+extern "C" void lt_torrent_handle_clear_error(lt_torrent_handle_t handle) {
+    if (!handle) return;
+    auto h = static_cast<lt::torrent_handle*>(handle);
+    if (!h->is_valid()) return;
+    try {
+        h->clear_error();
+    } catch (const std::exception&) {
+    }
+}
+
+extern "C" void lt_torrent_handle_resume(lt_torrent_handle_t handle) {
+    if (!handle) return;
+    auto h = static_cast<lt::torrent_handle*>(handle);
+    if (!h->is_valid()) return;
+    try {
+        h->resume();
+    } catch (const std::exception&) {
+    }
 }
 
 // TSI-2277: Extract the current tracker list from a torrent_handle.
