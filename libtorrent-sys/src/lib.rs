@@ -41,17 +41,30 @@ pub mod fault {
     }
 
     extern "C" {
-        fn lt_disk_io_any_piece_publish_failed(info_hash_hex: *const c_char) -> c_int;
+        fn lt_disk_io_failed_pieces(
+            info_hash_hex: *const c_char,
+            out: *mut c_int,
+            capacity: c_int,
+        ) -> c_int;
     }
 
-    /// Whether this torrent has any piece whose publication failure has not
-    /// been cleared yet. Such a failure pauses libtorrent on the disk error,
-    /// which also drops the swarm; callers resume it so the pieces that are
-    /// still fetchable stay reachable.
-    pub fn any_piece_publish_failed(info_hash_hex: &str) -> bool {
+    /// Piece indices whose publication failure has not been cleared, in
+    /// ascending order. Empty when the torrent has no such failure.
+    pub fn failed_pieces(info_hash_hex: &str) -> Vec<i32> {
         let hash = std::ffi::CString::new(info_hash_hex).expect("info hash without NUL");
-        // SAFETY: `hash` outlives the call; both sides only read the string.
-        unsafe { lt_disk_io_any_piece_publish_failed(hash.as_ptr()) != 0 }
+        // SAFETY: `hash` outlives both calls. The first asks for the count with
+        // no output buffer; the second writes at most `out.len()` indices,
+        // which is exactly the count the C side reported.
+        unsafe {
+            let count = lt_disk_io_failed_pieces(hash.as_ptr(), std::ptr::null_mut(), 0);
+            if count <= 0 {
+                return Vec::new();
+            }
+            let mut out = vec![0; count as usize];
+            let written = lt_disk_io_failed_pieces(hash.as_ptr(), out.as_mut_ptr(), count);
+            out.truncate(written.max(0) as usize);
+            out
+        }
     }
 
     extern "C" {

@@ -161,3 +161,108 @@ fn tc_cache_09_failed_piece_reads_eio_and_published_prefix_stays_readable() {
 
     engine.shutdown();
 }
+
+/// A failed piece must not poison a full recheck. `force_recheck` hashes every
+/// piece, including the one whose publication failed. That hash has to answer
+/// the check's own "not on disk" verdict (an empty hash with no storage error):
+/// a storage error is fatal to `on_piece_hashed`, which pauses the torrent and
+/// restarts the check from the first piece, so the check never finishes. A
+/// check that runs to completion leaves `CheckingFiles` on its own (C-5.5.5:
+/// a failed piece must not shut the rest of the mount down).
+#[test]
+fn tc_cache_09_force_recheck_with_a_failed_piece_completes() {
+    let _slot = wave_slot();
+    let _guard = base::acquire_session_lock();
+    let harness = base::TestHarness::with_torrent(|announce_url| {
+        base::build_multipiece_torrent_pieces(announce_url, "tc-cache-09-recheck", 2)
+    });
+    let info = TorrentInfo::from_bytes(harness.torrent_data.clone()).expect("parse torrent");
+    let info_hash_hex = hex::encode(info.info_hash().expect("info hash"));
+
+    let cache_root = tempfile::TempDir::new().expect("cache root");
+    let cache_dir = cache_root.path().join("pieces");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+    let mut config = quiet_config();
+    config.connections.listen_interfaces = Some("127.0.0.1:0".to_string());
+    let mut session = torrentfs::download::Session::new_with_custom_storage(&config, &cache_dir)
+        .expect("downloader session");
+
+    // A plain add wants every piece, so the second one is downloaded and its
+    // publish failure is recorded before the check runs.
+    let blocked = final_piece_path(&cache_dir, &info_hash_hex, 1);
+    std::fs::create_dir_all(&blocked).expect("block the second publish path");
+    let handle = session.add_torrent(&info, &cache_dir).expect("add torrent");
+
+    // Download the first piece alone first: a piece-1 retry would pause the
+    // torrent and abort the piece-0 writes long before it completes (there is
+    // no engine here to keep the torrent running).
+    assert!(handle.set_piece_priority(1, 0));
+    assert!(handle.set_piece_priority(0, 7));
+    let download_deadline = Instant::now() + Duration::from_secs(120);
+    while !handle.have_piece(0) {
+        handle.clear_error();
+        handle.resume();
+        assert!(
+            Instant::now() < download_deadline,
+            "the first piece never downloaded"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Now let the second piece download. Its publish failure pauses the
+    // torrent; clear and resume like the engine does until the failure is
+    // recorded. The record is what the recheck below must survive.
+    assert!(handle.set_piece_priority(1, 1));
+    let failure_deadline = Instant::now() + Duration::from_secs(60);
+    while libtorrent_sys::fault::failed_pieces(&info_hash_hex).is_empty() {
+        handle.clear_error();
+        handle.resume();
+        assert!(
+            Instant::now() < failure_deadline,
+            "the second piece never failed to publish"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !handle.have_piece(1),
+        "the failed piece was reported available"
+    );
+
+    assert!(handle.force_recheck(), "force_recheck was rejected");
+
+    // `force_recheck` first returns to CheckingResumeData and only then runs
+    // the full check; wait for the check itself before judging its outcome.
+    // A piece-1 retry can pause the torrent again (there is no engine here to
+    // keep it running), so clear and resume like the engine does — the check
+    // must still run to completion.
+    let start_deadline = Instant::now() + Duration::from_secs(15);
+    while handle.status().expect("torrent status").state
+        != torrentfs::download::TorrentState::CheckingFiles
+    {
+        handle.clear_error();
+        handle.resume();
+        assert!(Instant::now() < start_deadline, "the recheck never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let finish_deadline = Instant::now() + Duration::from_secs(10);
+    while handle.status().expect("torrent status").state
+        == torrentfs::download::TorrentState::CheckingFiles
+    {
+        handle.clear_error();
+        handle.resume();
+        assert!(
+            Instant::now() < finish_deadline,
+            "the recheck never finished: the failed piece restarts it from the \
+             first piece"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(handle.have_piece(0), "the recheck dropped the valid piece");
+    assert!(
+        !handle.have_piece(1),
+        "the failed piece was reported available after the recheck"
+    );
+    assert!(blocked.is_dir(), "the blocking directory was replaced");
+
+    drop(handle);
+}

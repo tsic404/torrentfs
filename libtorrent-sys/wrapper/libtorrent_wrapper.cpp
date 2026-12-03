@@ -259,16 +259,24 @@ extern "C" int lt_disk_io_piece_publish_failed(const char* info_hash_hex,
     return it->second.count(piece_index) > 0 ? 1 : 0;
 }
 
-// Whether any piece of this torrent has an uncleared publication failure. A
-// failure pauses the torrent on the disk error libtorrent raises, which also
-// disconnects the swarm; the read path uses this to keep the torrent running
-// for the pieces that are still fetchable (C-5.5.5).
-extern "C" int lt_disk_io_any_piece_publish_failed(const char* info_hash_hex)
+// Copy up to `capacity` piece indices whose publication failure has not been
+// cleared into `out`, in ascending order, and return the number of failed
+// pieces (which may exceed `capacity`). The read path takes those pieces out of
+// the wanted set: a wanted failed piece is re-requested, fails again and pauses
+// the torrent once more, dropping the swarm every time.
+extern "C" int lt_disk_io_failed_pieces(const char* info_hash_hex, int* out,
+    int capacity)
 {
     if (!info_hash_hex) return 0;
     std::lock_guard<std::mutex> lock(g_piece_failure_mutex);
     auto it = g_failed_pieces.find(info_hash_hex);
-    return it != g_failed_pieces.end() && !it->second.empty() ? 1 : 0;
+    if (it == g_failed_pieces.end()) return 0;
+    int count = 0;
+    for (int piece_index : it->second) {
+        if (out && count < capacity) out[count] = piece_index;
+        ++count;
+    }
+    return count;
 }
 
 // Drop the failure record for one piece. Called when a read has answered the
@@ -2343,6 +2351,18 @@ public:
         }
 
         PieceWriteState& state = state_it->second;
+        if (state.fd < 0) {
+            // The descriptor was closed by a pause. The staging file already
+            // holds the blocks written before it, so reopen without truncating
+            // and keep counting from the bookkeeping that survived.
+            int const fd = ::open(piece_staging_path(piece_index).c_str(),
+                O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+            if (fd < 0) {
+                m_write_states.erase(state_it);
+                return fail_storage_piece(piece_index);
+            }
+            state.fd = fd;
+        }
         {
             // Shared with the Rust read path: a reader must not observe a
             // half-written piece file (the lock is per info hash, not per
@@ -2374,21 +2394,20 @@ public:
         return true;
     }
 
-    // A hash job may run on a piece that is still being written. A still-open
-    // descriptor therefore means the piece is incomplete: close it without
-    // publishing, so the hash sees no final file (a mismatch) and the staged
-    // bytes stay invisible to both the restart scan and the published path.
+    // A hash job may run on a piece that is still being written. Flush the
+    // staged bytes so they are durable, but keep the write state: dropping it
+    // would lose the blocks already written and the piece could never reach
+    // its final block.
     void flush_open_piece(int piece_index) {
         auto it = m_write_states.find(piece_index);
-        if (it == m_write_states.end()) return;
-        ::close(it->second.fd);
-        m_write_states.erase(it);
+        if (it == m_write_states.end() || it->second.fd < 0) return;
+        ::fsync(it->second.fd);
     }
 
     void clear_piece(int piece_index) {
         auto it = m_write_states.find(piece_index);
         if (it == m_write_states.end()) return;
-        ::close(it->second.fd);
+        if (it->second.fd >= 0) ::close(it->second.fd);
         m_write_states.erase(it);
         // Drop the partial staging bytes; the marker is left alone because a
         // published piece that libtorrent is clearing must stay tagged
@@ -2396,11 +2415,24 @@ public:
         ::unlink(piece_staging_path(piece_index).c_str());
     }
 
+    // Close every open staging descriptor. libtorrent stops the storage on a
+    // pause (`disk_interface::async_stop_torrent`), and the descriptors must
+    // not outlive that call. The per-piece block bookkeeping deliberately
+    // survives: the staged bytes stay on disk, and a block that arrives after
+    // the resume reopens the same staging file. Dropping the bookkeeping here
+    // loses every block written before the pause, so the piece can never reach
+    // its final block after the resume — while libtorrent still believes all
+    // its blocks were written. Its verify then hashes a piece that was never
+    // published, counts the mismatch as corrupt data and bans the peer that
+    // supplied it.
     void close_write_handles() {
         for (auto& entry : m_write_states) {
-            if (entry.second.fd >= 0) ::close(entry.second.fd);
+            if (entry.second.fd >= 0) {
+                ::fsync(entry.second.fd);
+                ::close(entry.second.fd);
+                entry.second.fd = -1;
+            }
         }
-        m_write_states.clear();
     }
 
     bool has_piece(int piece_index) {
@@ -3024,9 +3056,16 @@ public:
         std::function<void(lt::piece_index_t, lt::sha1_hash const&, lt::storage_error const&)> handler) override
     {
         DiskCallbackScope callback_scope;
-        (void)flags;
-        TORRENTFS_DIAG("[DIAG] async_hash CALLED piece=%d v2_size=%zu\n",
-                static_cast<int>(piece), v2.size());
+        // The full-file check (a `force_recheck` or a cold start) hashes every
+        // piece with `sequential_access`; a piece verification after download
+        // (`torrent::verify_piece`) does not. The two callbacks treat a
+        // storage error differently: `on_piece_verified` ignores
+        // `operation_aborted`, `on_piece_hashed` treats it as fatal and
+        // restarts the check. The failed-piece answer below must therefore
+        // depend on which of them is waiting.
+        bool const checking = bool(flags & lt::disk_interface::sequential_access);
+        TORRENTFS_DIAG("[DIAG] async_hash CALLED piece=%d v2_size=%zu checking=%d\n",
+                static_cast<int>(piece), v2.size(), checking ? 1 : 0);
         auto storage_ptr = get_storage(storage);
         if (!storage_ptr) {
             TORRENTFS_DIAG("[DIAG] async_hash piece=%d => no storage\n", static_cast<int>(piece));
@@ -3040,12 +3079,40 @@ public:
         }
 
         PieceStorage* ps = storage_ptr.get();
-        storage_ptr->submit([this, ps, piece, v2, handler = std::move(handler)]() mutable {
+        storage_ptr->submit([this, ps, piece, v2, checking,
+            handler = std::move(handler)]() mutable {
             int const piece_idx = static_cast<int>(piece);
             // A piece that finished writing may still own an open descriptor
             // when the hash job arrives first; flush it once so the hash reads
             // durable bytes.
             ps->flush_open_piece(piece_idx);
+
+            // A piece whose publication failed has no final file by contract
+            // (C-5.5.4): it stays unavailable until a later publish succeeds.
+            //
+            // A download-time verification must not report that missing file
+            // as a hash mismatch: libtorrent would count it as corrupt data
+            // and ban the peer that supplied it, blaming the swarm for a
+            // storage failure. `operation_aborted` is the verifier's "no
+            // verdict" answer and is dropped there.
+            //
+            // A full check is different: `on_piece_hashed` treats that same
+            // error as fatal (it pauses the torrent and restarts the check
+            // from zero), so a failed piece would make every recheck abort
+            // forever. The check wants the ordinary "not on disk" answer — an
+            // empty hash with no error — so it records the piece as missing
+            // and continues.
+            if (!checking && lt_disk_io_piece_publish_failed(
+                    ps->get_info_hash_hex().c_str(), piece_idx) != 0) {
+                TORRENTFS_DIAG("[DIAG] async_hash piece=%d => publication failed, hash aborted\n",
+                        piece_idx);
+                for (auto& h : v2) h = lt::sha256_hash();
+                enqueue_completion([h = std::move(handler), p = piece] {
+                    h(p, lt::sha1_hash(),
+                        lt::storage_error(lt::error_code(boost::asio::error::operation_aborted)));
+                });
+                return;
+            }
 
             int64_t const sz = ps->piece_size(piece_idx);
             TORRENTFS_DIAG("[DIAG] async_hash piece=%d file_size=%ld\n", piece_idx, (long)sz);
