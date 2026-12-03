@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # Design acceptance case TC-negative-03: F4 — persistent state does not live
 # inside the FUSE mount by default, and pointing it there produces no
-# persistence illusion across a remount (`docs/03-acceptance.md` §J AC-92).
+# persistence illusion across a remount.
+#
+# Frozen design: tsic/torrentfs-design@d1217d83973e7de57c34ffa599fde45c7b52fcee
+# — `docs/03-acceptance.md` §J AC-92 (the two observations above) and §D AC-37
+# (a read that needs a piece whose publication failed is EIO, not ENODATA).
+# A failed read is therefore judged by the classification the engine logged:
+# EIO when the daemon names a piece-publish failure, ENODATA for the whole
+# NoPeers/Timeout family (no seeder, cache stall, slow swarm, settling and
+# piece-wait timeouts).  Only diagnostics written for that read count.
 #
 # Container-executable form: released binary with a local seeder, so the
 # configured cache path is exercised by a real read instead of only existing.
@@ -17,6 +25,66 @@ MNT="${2:-/tmp/torrentfs_acceptance_negative03}"
 source "$ROOT_DIR/tests/acceptance/lib_acceptance_env.sh"
 require_fuse
 env_init TC-negative-03
+
+# Classify failures from the client's strerror text, so force the C locale:
+# a localized environment would otherwise turn every errno into "unknown".
+export LC_ALL=C
+
+# map a failed client read to the errno class the frozen contract names.
+# Empty when the failure is something else.
+read_errno_name() {
+    if grep -q "Input/output error" "$1"; then
+        printf '%s\n' EIO
+    elif grep -q "No data available" "$1"; then
+        printf '%s\n' ENODATA
+    elif grep -q "No such file or directory" "$1"; then
+        printf '%s\n' ENOENT
+    fi
+}
+
+# log_offset — current daemon-log byte offset.  Diagnostics written before a
+# read must not stand in for that read's errno.
+log_offset() {
+    wc -c < "$LOG_FILE"
+}
+
+# require_classified_stall LABEL ERRNO READ_ERR LOG_START — a failed read is
+# only evidence when its errno matches a diagnostic the daemon logged for that
+# read (bytes after LOG_START).  ENODATA accepts the whole NoPeers/Timeout
+# family the errno mapping covers (C-2.3.6), including the settling and
+# piece-wait timeouts that carry no stall hint.  Sets LAST_DIAG to the matching
+# line for the carrier's record.
+require_classified_stall() {
+    local label="$1" errno="$2" err_file="$3" log_start="$4" new_log
+    new_log="$(tail -c +$((log_start + 1)) "$LOG_FILE")"
+    case "$errno" in
+    EIO)
+        LAST_DIAG="$(printf '%s\n' "$new_log" | grep -m1 -o 'piece [0-9][0-9]* failed to publish; unavailable until a later publish succeeds' || true)"
+        [ -n "$LAST_DIAG" ] || {
+            cat "$err_file" >&2
+            printf '%s\n' "$new_log" | grep -n "Failed to read" >&2 || true
+            fail "$label returned EIO without the piece-publish diagnostic"
+        }
+        ;;
+    ENODATA)
+        LAST_DIAG="$(printf '%s\n' "$new_log" | grep -m1 -E 'Failed to read.*(NoPeers\(|Timeout\(|no peers available:|Operation timed out:)|no seeder connected \(|read stalled on the on-disk cache|read stalled on a slow swarm|Read timed out for info_hash' || true)"
+        [ -n "$LAST_DIAG" ] || {
+            cat "$err_file" >&2
+            printf '%s\n' "$new_log" | grep -n "Failed to read" >&2 || true
+            fail "$label returned ENODATA without a no-seeder/timeout diagnostic"
+        }
+        LAST_DIAG="$(printf '%s\n' "$LAST_DIAG" | sed -e 's/^.*\(Failed to read\)/\1/' -e 's/^.*\(no seeder connected \)/\1/' -e 's/^.*\(read stalled on \)/\1/' -e 's/^.*\(Read timed out for info_hash\)/\1/' | cut -c1-260)"
+        ;;
+    *)
+        cat "$err_file" >&2
+        fail "$label failed without a contract errno (expected EIO after a failed publish or ENODATA for a timeout)"
+        ;;
+    esac
+}
+
+LAST_DIAG=""
+FIRST_ERRNO=none
+SECOND_ERRNO=none
 
 SRC_FILE="$(payload_patterned seed.bin 65536)"
 tracker_start
@@ -62,16 +130,22 @@ TOTAL="$(sed -n 's/^  Total: \([0-9]*\).*/\1/p' "$MNT/.stats" | head -n1)"
 # configured cache points, and AC-92's cache half is about where those pieces
 # end up.  The criterion is "no persistence illusion", not a particular
 # outcome: the read may be served (pieces then have to be genuinely on the
-# underlying filesystem) or may fail with ENODATA (nothing to be served from),
-# and the remount below is judged against whichever happened.
+# underlying filesystem) or may fail.  A failed read must still land on the
+# frozen classification — EIO for a failed piece publication (AC-37), ENODATA
+# for any NoPeers/Timeout read — and the carrier records the observed errno
+# with the daemon diagnostic written for that read.
 wait_peer_known "$INFOHASH" 2 || fail "client never announced to the tracker"
+FIRST_LOG_START="$(log_offset)"
 FIRST_RC=0
 read_retry "$MNT/data/seed.torrent/seed.bin" "$W/inside.out" 3 || FIRST_RC=$?
+FIRST_DIAG=""
 if [ "$FIRST_RC" = 0 ]; then
     cmp -s "$W/inside.out" "$SRC_FILE" || fail "the in-mount-state read returned the wrong bytes"
 else
-    grep -q "No data available" "$W/read.err" \
-        || { cat "$W/read.err" >&2; fail "the in-mount-state read failed without ENODATA"; }
+    FIRST_ERRNO="$(read_errno_name "$W/read.err")"
+    require_classified_stall "the in-mount-state read" "$FIRST_ERRNO" "$W/read.err" "$FIRST_LOG_START"
+    FIRST_DIAG="$LAST_DIAG"
+    echo "  in-mount read failed: $FIRST_ERRNO ($FIRST_DIAG)"
 fi
 SERVED_FIRST="$(peer_served)"
 
@@ -112,9 +186,28 @@ fi
 # without downloading; one that is gone may leave the read failing or make it
 # download again — but it must never be served as if pieces were there.
 SECOND_RC=0
+SECOND_LOG_START="$(log_offset)"
 read_retry "$MNT/data/seed.torrent/seed.bin" "$W/again.out" 3 || SECOND_RC=$?
+SECOND_DIAG=""
 if [ "$SECOND_RC" = 0 ]; then
     cmp -s "$W/again.out" "$SRC_FILE" || fail "the remounted read returned the wrong bytes"
+else
+    SECOND_ERRNO="$(read_errno_name "$W/read.err")"
+    if [ "$REAL_DB" = 1 ]; then
+        # The projection is genuinely there, so a failed read still has to be
+        # one of the contract's classified outcomes.
+        require_classified_stall "the remounted read" "$SECOND_ERRNO" "$W/read.err" "$SECOND_LOG_START"
+        SECOND_DIAG="$LAST_DIAG"
+        echo "  remounted read failed: $SECOND_ERRNO ($SECOND_DIAG)"
+    else
+        # No underlying state: the path is gone, so ENOENT is the honest
+        # failure.  Record it rather than accepting an arbitrary error.
+        [ "$SECOND_ERRNO" = ENOENT ] || {
+            cat "$W/read.err" >&2
+            fail "the projection is gone but the remounted read failed with ${SECOND_ERRNO:-an unrecognized error} instead of ENOENT"
+        }
+        echo "  remounted read failed: ENOENT (no underlying database, projection absent)"
+    fi
 fi
 SERVED_SECOND="$(peer_served)"
 DELTA=$(( ${SERVED_SECOND:-0} - ${SERVED_FIRST:-0} ))
@@ -126,4 +219,4 @@ elif [ "$SECOND_RC" = 0 ] && [ "$DELTA" -le 0 ]; then
     fail "no cache pieces survived on the underlying filesystem yet the remount served the read without downloading — a persistence illusion"
 fi
 
-echo "TC-negative-03: PASS (default state outside the mount; in-mount state recorded as db_present=$REAL_DB cache_pieces=$CACHE_PRESENT read_ok=$([ "$FIRST_RC" = 0 ] && echo yes || echo no) again_ok=$([ "$SECOND_RC" = 0 ] && echo yes || echo no), remount consistent, no illusion: $DELTA pieces re-downloaded)"
+echo "TC-negative-03: PASS (default state outside the mount; in-mount state recorded as db_present=$REAL_DB cache_pieces=$CACHE_PRESENT read_errno=$FIRST_ERRNO again_errno=$SECOND_ERRNO read_ok=$([ "$FIRST_RC" = 0 ] && echo yes || echo no) again_ok=$([ "$SECOND_RC" = 0 ] && echo yes || echo no), remount consistent, no illusion: $DELTA pieces re-downloaded)"
