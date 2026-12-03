@@ -225,6 +225,10 @@ struct EngineState {
     /// [`Self::empty_swarm_since`], so the `.stats` slow-swarm alert fires on a
     /// sustained stall rather than on the zero rate of a just-connected seeder.
     slow_swarm_since: HashMap<String, Instant>,
+    /// Per-info_hash "already re-announced for this failure epoch" marks: the
+    /// recovery after a publication failure announces once, not on every
+    /// retry read, and a cleared failure record starts a new epoch.
+    publish_failure_reannounced: HashSet<String>,
 }
 
 /// Join the thread behind `join`, either unconditionally (`None`) or bounded by
@@ -386,6 +390,7 @@ impl DownloadEngine {
                     seen_reader_demand: 0,
                     reader_demand_until: None,
                     slow_swarm_since: HashMap::new(),
+                    publish_failure_reannounced: HashSet::new(),
                 };
                 let _ = init_tx.send(Ok(()));
                 engine_loop(state, rx);
@@ -1957,6 +1962,7 @@ impl EngineState {
         self.private_torrents.remove(info_hash);
         self.cold_flights.remove(info_hash);
         self.sourceless.remove(info_hash);
+        self.publish_failure_reannounced.remove(info_hash);
         Ok(())
     }
 
@@ -2127,12 +2133,7 @@ impl EngineState {
         // reads then find no peer and wait out their whole window. Keep the
         // torrent running — the failed piece stays unavailable (C-5.5.4) while
         // everything else is still fetched on demand (C-5.5.5).
-        if libtorrent_sys::fault::any_piece_publish_failed(&prepared.info_hash) {
-            if let Some(handle) = self.handles.get(&prepared.info_hash) {
-                handle.clear_error();
-                handle.resume();
-            }
-        }
+        self.recover_paused_after_publish_failure(&prepared.info_hash);
 
         let mut read = PendingRead::new(prepared, reply);
         if is_settling_state(read.status.state) {
@@ -2150,6 +2151,42 @@ impl EngineState {
             return;
         }
         self.pending_reads.push(read);
+    }
+
+    /// Recover a torrent from a piece publication failure: clear the disk
+    /// error libtorrent paused it on, resume it, and stop wanting the pieces
+    /// whose publish failed.
+    ///
+    /// The pause drops the swarm, so unrelated reads would otherwise spend
+    /// their whole discovery window with no peer (C-5.5.5). Worse, a failed
+    /// piece that stays wanted is re-requested, fails again and pauses the
+    /// torrent once more, so the swarm never stays up. The failed pieces stay
+    /// unavailable (C-5.5.4) until a read that needs one clears its record and
+    /// demands it again (C-5.5.5, [`Self::answer_failed_piece`]).
+    fn recover_paused_after_publish_failure(&mut self, info_hash: &str) {
+        let failed = libtorrent_sys::fault::failed_pieces(info_hash);
+        if failed.is_empty() {
+            self.publish_failure_reannounced.remove(info_hash);
+            return;
+        }
+        let handle = match self.handles.get(info_hash) {
+            Some(handle) => handle,
+            None => return,
+        };
+        handle.clear_error();
+        handle.resume();
+        // The pause dropped every peer; one announce per failure epoch lets
+        // the tracker hand the seeder back. Re-announcing on every retry read
+        // would hammer the tracker instead.
+        if self
+            .publish_failure_reannounced
+            .insert(info_hash.to_string())
+        {
+            let _ = handle.force_reannounce();
+        }
+        for piece_idx in failed {
+            self.scheduler.piece_failed(handle, info_hash, piece_idx);
+        }
     }
 
     /// Validate a read and collect everything the wait machine needs.  Errors
@@ -2672,6 +2709,10 @@ impl EngineState {
             let _ = handle.force_reannounce();
         }
         libtorrent_sys::fault::clear_piece_publish_failed(&read.info_hash, piece_idx);
+        // The recovery stopped wanting this piece; the retry that follows the
+        // piece error has to be able to request it again (C-5.5.5).
+        self.scheduler.piece_retry(&read.info_hash, piece_idx);
+        self.publish_failure_reannounced.remove(&read.info_hash);
         Err(TorrentError::PieceNotReady(format!(
             "piece {} failed to publish; unavailable until a later publish succeeds",
             piece_idx
@@ -3251,7 +3292,15 @@ impl EngineState {
         }
         let parked = std::mem::take(&mut self.pending_reads);
         let mut remaining = Vec::with_capacity(parked.len());
+        let mut recovered: Vec<String> = Vec::new();
         for mut read in parked {
+            // A publish failure can land while these reads are parked; recover
+            // once per torrent per tick so a paused handle does not sit out the
+            // whole wait it is parked in.
+            if !recovered.iter().any(|hash| hash == &read.info_hash) {
+                self.recover_paused_after_publish_failure(&read.info_hash);
+                recovered.push(read.info_hash.clone());
+            }
             match self.poll_read(&mut read) {
                 Some(result) => self.finish_read(&read, result),
                 None => remaining.push(read),

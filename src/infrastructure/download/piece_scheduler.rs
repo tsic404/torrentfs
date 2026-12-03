@@ -143,6 +143,12 @@ pub struct PieceScheduler {
     /// ordinary recomputes write only changed pieces (O(changed), not
     /// O(num_pieces)).
     dirty: HashSet<String>,
+    /// Per-info_hash pieces whose publication failed and whose failure record
+    /// has not been cleared.  A wanted piece in this set would be re-requested
+    /// by libtorrent, fail again and pause the torrent once more (dropping the
+    /// swarm every time), so `recompute` keeps it at [`DEFAULT_PRIORITY`] until
+    /// a read clears the record (`piece_retry`).
+    failed: HashMap<String, HashSet<i32>>,
     /// Cache capacity (bytes).  Caps the read-ahead window so prefetch never
     /// outruns the cache: a window larger than the cache would make the
     /// prefetch download evict the pieces the current read is still serving,
@@ -161,6 +167,7 @@ impl PieceScheduler {
             next_read_id: 0,
             prefetch: HashMap::new(),
             dirty: HashSet::new(),
+            failed: HashMap::new(),
             cache_capacity_bytes,
         }
     }
@@ -185,6 +192,7 @@ impl PieceScheduler {
         self.total_sizes.insert(info_hash.to_string(), total_size);
         self.prefetch.remove(info_hash);
         self.dirty.remove(info_hash);
+        self.failed.remove(info_hash);
         Ok(())
     }
 
@@ -308,6 +316,44 @@ impl PieceScheduler {
         Ok(())
     }
 
+    /// `PieceFailed` event: a piece's publication failed.  Take it out of the
+    /// wanted set until a read that needs it clears the failure record: a
+    /// wanted failed piece is re-requested, fails again and pauses the torrent
+    /// once more, dropping the swarm every cycle.
+    pub fn piece_failed(&mut self, handle: &TorrentHandle, info_hash: &str, piece_index: i32) {
+        if piece_index < 0 {
+            return;
+        }
+        self.failed
+            .entry(info_hash.to_string())
+            .or_default()
+            .insert(piece_index);
+        if let Some(priorities) = self.elevated.get_mut(info_hash) {
+            if let Some(priority) = priorities.get_mut(piece_index as usize) {
+                if *priority != DEFAULT_PRIORITY {
+                    *priority = DEFAULT_PRIORITY;
+                    handle.set_piece_priority(piece_index, DEFAULT_PRIORITY);
+                }
+            }
+        }
+    }
+
+    /// `PieceRetry` event: a read cleared the piece's failure record and is
+    /// about to demand it again (C-5.5.5).  Drop the suppression so the next
+    /// `recompute` can request the piece once more.
+    pub fn piece_retry(&mut self, info_hash: &str, piece_index: i32) {
+        let empty = match self.failed.get_mut(info_hash) {
+            Some(failed) => {
+                failed.remove(&piece_index);
+                failed.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.failed.remove(info_hash);
+        }
+    }
+
     /// Mark a torrent's libtorrent piece priorities as out-of-band with the
     /// in-memory cache (a `force_recheck` reset them).  The next `recompute`
     /// fully rewrites every priority once, then clears the flag; ordinary
@@ -372,6 +418,7 @@ impl PieceScheduler {
         self.readers.remove(info_hash);
         self.prefetch.remove(info_hash);
         self.dirty.remove(info_hash);
+        self.failed.remove(info_hash);
     }
 
     // ── Internals ─────────────────────────────────────────────────────
@@ -410,6 +457,7 @@ impl PieceScheduler {
             .map(|r| r.as_slice())
             .unwrap_or(&[]);
         let prefetch = self.prefetch.get(info_hash).map(|p| p.as_slice());
+        let failed = self.failed.get(info_hash);
         let target = match resolve_target(readers, prefetch, num_pieces as usize) {
             Some(t) => t,
             None => {
@@ -429,7 +477,12 @@ impl PieceScheduler {
             // every recompute O(torrent pieces) instead of O(read window).
             let cached =
                 prio != 0 && Self::is_cached_complete(store, info_hash, p as i32, geometry);
-            let new_prio = if cached { 0 } else { prio };
+            // A piece whose publication failed cannot be completed by
+            // downloading it again: libtorrent would re-request it, the write
+            // would fail again and pause the torrent once more.  Keep it out of
+            // the wanted set until a read clears the record (`piece_retry`).
+            let suppressed = prio != 0 && failed.is_some_and(|f| f.contains(&(p as i32)));
+            let new_prio = if cached || suppressed { 0 } else { prio };
             // Skip unchanged pieces on the ordinary path (O(changed)); the
             // in-memory cache is authoritative except after a recheck, whose
             // out-of-band priority reset is covered by the one-shot full
