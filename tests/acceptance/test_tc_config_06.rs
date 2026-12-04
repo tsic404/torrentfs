@@ -179,9 +179,26 @@ fn measure_first_health_alert(
     }
 }
 
+/// The default grace is 15 s, but the first observed alert instant carries the
+/// session's own snapshot phase: the same 15 s grace has been observed at both
+/// 15 s and 20 s in different sessions.  Two sessions' wall-clock instants
+/// therefore cannot be subtracted; each session is judged inside its own
+/// window instead.
+const DEFAULT_ALERT_EARLIEST: Duration = Duration::from_secs(14);
+const DEFAULT_ALERT_LATEST: Duration = Duration::from_secs(25);
+/// A 4 s grace alerts inside this window.
+const FOUR_ALERT_EARLIEST: Duration = Duration::from_secs(2);
+const FOUR_ALERT_LATEST: Duration = Duration::from_secs(10);
+/// How much earlier the 4 s configuration must stay than the default: the
+/// latest 4 s instant precedes the earliest default instant by this much.
+const EARLIER_GAP: Duration = Duration::from_secs(4);
+
 /// The alert grace is the engine's effective no-seeder value: an unset key and
-/// an explicit 0 must alert at the same point, while a 4 s configuration alerts
-/// materially earlier.
+/// an explicit 0 must alert inside the 15 s window, while a 4 s configuration
+/// alerts inside its own, materially earlier window.  The comparison is between
+/// each session's observed instant and its allowed window, not between the two
+/// sessions' clocks: the snapshot phase can shift one instant by 5 s, so a
+/// cross-session split has no judgement power.
 #[test]
 fn tc_config_06_health_alert_grace_matches_effective_value() {
     let _slot = wave_slot();
@@ -206,31 +223,25 @@ fn tc_config_06_health_alert_grace_matches_effective_value() {
 
     for (label, elapsed) in [("unset", unset), ("zero", zero)] {
         assert!(
-            elapsed >= Duration::from_secs(14),
+            elapsed >= DEFAULT_ALERT_EARLIEST,
             "{label}: the alert must wait out the 15s grace, fired after {elapsed:?}"
         );
         assert!(
-            elapsed <= Duration::from_secs(25),
+            elapsed <= DEFAULT_ALERT_LATEST,
             "{label}: the alert must fire on the 15s grace (snapshot-start skew included), \
              fired after {elapsed:?}"
         );
     }
 
-    let split = unset.abs_diff(zero);
     assert!(
-        split <= Duration::from_secs(2),
-        "0 and unset must alert at the same point, split by {split:?} \
-         (unset {unset:?}, zero {zero:?})"
-    );
-
-    assert!(
-        four >= Duration::from_secs(2) && four <= Duration::from_secs(10),
+        four >= FOUR_ALERT_EARLIEST && four <= FOUR_ALERT_LATEST,
         "a 4s value must alert on its own grace, fired after {four:?}"
     );
     assert!(
-        unset.saturating_sub(four) >= Duration::from_secs(5),
-        "the 4s configuration must alert materially earlier than the default \
-         (four {four:?}, unset {unset:?})"
+        four + EARLIER_GAP <= DEFAULT_ALERT_EARLIEST,
+        "the 4s configuration must alert materially earlier than the default: it must \
+         stay {EARLIER_GAP:?} ahead of the default window's start, but fired after \
+         {four:?} against a window starting at {DEFAULT_ALERT_EARLIEST:?}"
     );
 }
 

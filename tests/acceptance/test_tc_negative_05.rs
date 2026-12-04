@@ -1,18 +1,24 @@
 //! Design acceptance case TC-negative-05: expanding a directory at one-entry
-//! pagination granularity costs must grow with the entry count, not with its
-//! square (`docs/03-acceptance.md` §J AC-91).
+//! pagination granularity must grow with the entry count, not with its square
+//! (`docs/03-acceptance.md` §J AC-91, §验收范围规则).
 //!
 //! The walk mirrors the kernel: one entry consumed per `readdir` call, the
-//! next call resuming from that entry's offset.  A listing whose per-call
+//! next call resuming from that entry's offset.  Each scale runs on its own
+//! instance holding only that scale's directory, so a per-call full-table scan
+//! cannot hide behind the other scale's rows.  A listing whose per-call
 //! post-processing filters the whole directory and clones the tail costs
 //! O(directory) per call, so the two scales — 4x apart and in the ten
-//! thousands — come out roughly 16x apart.  A per-page listing comes out
+//! thousands — come out roughly 16x apart; a per-page listing comes out
 //! roughly 4x apart, under the design's 8x bound.
 //!
-//! The fixture seeds the database directly with two torrents, each with all
-//! its files in one `bulk/` directory, so the walk is the only thing measured.
+//! The 8x bound separates those shapes only while one full scan of the smaller
+//! scale costs at least half a request's fixed overhead: the calibration below
+//! measures both on this machine, raises both scales 4x once when that headroom
+//! is missing, and fails as undecidable if it stays missing rather than
+//! recording a pass.
 
 use std::collections::BTreeSet;
+use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use torrentfs::fuse::inodes::DATA_INO;
@@ -22,15 +28,46 @@ use crate::common::{service_with_state, wave_slot};
 
 pub const TC_ID: &str = "TC-negative-05";
 
-/// Smaller scale; the larger one is four times it and reaches the ten
-/// thousands, as AC-91 words it.
-const SMALL_ENTRIES: usize = 2_500;
+/// Smaller scale: AC-91 puts it at no fewer than twenty thousand entries and
+/// the larger one at four times it.  Both are raised together when the
+/// calibration finds no headroom.
+const SMALL_ENTRIES: usize = 20_000;
 const SCALE_FACTOR: usize = 4;
-const LARGE_ENTRIES: usize = SMALL_ENTRIES * SCALE_FACTOR;
 
-/// The design's bound: linear expansion is about `SCALE_FACTOR`, a per-call
-/// full-directory scan about `SCALE_FACTOR²`.
+/// Calibration tier, small enough that a scan of it costs nothing next to one
+/// request's fixed cost.
+const CALIBRATION_ENTRIES: usize = 100;
+
+/// The design's bound: a per-page listing is about `SCALE_FACTOR`, a listing
+/// that rescans the directory per call is about `SCALE_FACTOR²`.
 const MAX_GROWTH: f64 = 8.0;
+
+/// The design allows one 4x raise of both scales when headroom is missing and
+/// then stops the determination.
+const MAX_RAISES: usize = 1;
+
+/// Walks averaged for the scan bound; the minimum is the bound.
+const SCAN_SAMPLES: usize = 5;
+
+/// Floor under the calibrated fixed cost, so a zero reading cannot be divided
+/// by.
+const MIN_FIXED_COST: Duration = Duration::from_micros(1);
+
+/// One scale's expansion record.
+struct Tier {
+    entries: usize,
+    names: Vec<String>,
+    elapsed: Duration,
+}
+
+impl Tier {
+    /// One request's fixed cost: the walk issues one non-empty request per
+    /// entry plus the terminating empty one.
+    fn per_call(&self) -> Duration {
+        let calls = (self.names.len() + 1) as f64;
+        Duration::from_secs_f64(self.elapsed.as_secs_f64() / calls)
+    }
+}
 
 /// Every file of one torrent sits in a single directory, so one listing
 /// carries `entries` rows.
@@ -119,10 +156,13 @@ fn assert_exact(names: &[String], files: usize, label: &str) {
     );
 }
 
-#[test]
-fn tc_negative_05_one_entry_pagination_does_not_scan_the_directory_per_call() {
-    let _slot = wave_slot();
+/// Measure one scale on its own instance: seeded with only this directory's
+/// torrent, a listing that scans the whole table cannot match the other
+/// scale's cost, and a listing that rescans the directory pays for this scale
+/// alone.
+fn measure_tier(entries: usize, label: &str) -> Tier {
     let (mut service, _cache) = service_with_state();
+    let filename = format!("{label}.torrent");
     {
         let db = service
             .db
@@ -130,28 +170,118 @@ fn tc_negative_05_one_entry_pagination_does_not_scan_the_directory_per_call() {
             .expect("service owns its database")
             .clone();
         let mut guard = db.lock().expect("lock database");
-        seed_torrent(&mut guard, "small.torrent", SMALL_ENTRIES);
-        seed_torrent(&mut guard, "large.torrent", LARGE_ENTRIES);
+        seed_torrent(&mut guard, &filename, entries);
+    }
+    let dir = bulk_directory(&mut service, &filename);
+
+    // The first request materialises the listing once; the design does not
+    // judge that one-off cost (it amortises over the entries), so it stays
+    // outside the timed window.  Every later request is served from the
+    // listing and must cost a page, not a directory scan.
+    let warm = service
+        .readdir(dir, 0)
+        .unwrap_or_else(|e| panic!("{label}: warm readdir: {e:?}"));
+    assert!(
+        !warm.is_empty(),
+        "{label}: the warm readdir must list this directory's entries"
+    );
+
+    let (names, elapsed) = expand_one_entry_per_call(&mut service, dir);
+    assert_exact(&names, entries, &format!("{label} directory"));
+    Tier {
+        entries,
+        names,
+        elapsed,
+    }
+}
+
+/// The fixed per-request cost `c`, calibrated on a tier where a per-request
+/// scan costs nothing measurable.
+fn calibrated_fixed_cost() -> Duration {
+    measure_tier(CALIBRATION_ENTRIES, "calibration")
+        .per_call()
+        .max(MIN_FIXED_COST)
+}
+
+/// A lower bound on what one per-request full scan of `names` adds: a linear
+/// in-memory walk comparing every name against one probe, the cheapest shape
+/// the scope forbids (a materialised list filtered per request).  A database
+/// scan costs more, so this bounds the hardest violation to catch; the minimum
+/// of several walks is the bound.
+fn full_scan_lower_bound(names: &[String]) -> Duration {
+    let probe = names[names.len() / 2].as_str();
+    (0..SCAN_SAMPLES)
+        .map(|_| {
+            let start = Instant::now();
+            let hits = names.iter().filter(|name| name.as_str() == probe).count();
+            let elapsed = start.elapsed();
+            black_box(hits);
+            elapsed
+        })
+        .min()
+        .expect("SCAN_SAMPLES is not zero")
+}
+
+#[test]
+fn tc_negative_05_one_entry_pagination_does_not_scan_the_directory_per_call() {
+    let _slot = wave_slot();
+
+    let fixed_cost = calibrated_fixed_cost();
+    let mut small_entries = SMALL_ENTRIES;
+    let mut small = measure_tier(small_entries, "small");
+    let mut scan_cost = full_scan_lower_bound(&small.names);
+    let mut raises = 0;
+    while scan_cost < fixed_cost * 2 {
+        assert!(
+            raises < MAX_RAISES,
+            "TC-negative-05 has no discriminating power on this machine: one full scan \
+             of {small_entries} entries costs {scan_cost:?} against a fixed request cost \
+             of {fixed_cost:?}, short of the 2x headroom the {MAX_GROWTH}x bound needs to \
+             separate a per-request scan from a per-page listing after {raises} raise(s)"
+        );
+        raises += 1;
+        small_entries *= SCALE_FACTOR;
+        small = measure_tier(small_entries, "small");
+        scan_cost = full_scan_lower_bound(&small.names);
+        eprintln!(
+            "TC-negative-05: raised both scales to {small_entries}/{} entries; a full \
+             scan now costs {scan_cost:?} against a fixed request cost of {fixed_cost:?}",
+            small_entries * SCALE_FACTOR
+        );
     }
 
-    let small_dir = bulk_directory(&mut service, "small.torrent");
-    let large_dir = bulk_directory(&mut service, "large.torrent");
+    let large = measure_tier(small_entries * SCALE_FACTOR, "large");
 
-    let (small_names, small_elapsed) = expand_one_entry_per_call(&mut service, small_dir);
-    let (large_names, large_elapsed) = expand_one_entry_per_call(&mut service, large_dir);
+    eprintln!(
+        "TC-negative-05: fixed request {fixed_cost:?} (calibrated on \
+         {CALIBRATION_ENTRIES} entries), full-scan lower bound {scan_cost:?} on \
+         {small_entries} entries ({:.2}x the fixed cost, 2x required), scales {}/{} \
+         entries, raises {raises}",
+        scan_cost.as_secs_f64() / fixed_cost.as_secs_f64(),
+        small.entries,
+        large.entries
+    );
+    eprintln!(
+        "TC-negative-05: {} entries expanded in {:?} ({:.2?} per request), {} entries \
+         in {:?} ({:.2?} per request) — growth {:.2}x, bound {MAX_GROWTH}x",
+        small.entries,
+        small.elapsed,
+        small.per_call(),
+        large.entries,
+        large.elapsed,
+        large.per_call(),
+        large.elapsed.as_secs_f64() / small.elapsed.as_secs_f64().max(1e-9)
+    );
 
-    assert_exact(&small_names, SMALL_ENTRIES, "small directory");
-    assert_exact(&large_names, LARGE_ENTRIES, "large directory");
-
-    // A walk that finishes inside a microsecond would make the ratio
-    // meaningless; treat it as the 1µs floor instead of dividing by zero.
-    let baseline = small_elapsed.max(Duration::from_micros(1)).as_secs_f64();
-    let growth = large_elapsed.as_secs_f64() / baseline;
+    let growth = large.elapsed.as_secs_f64() / small.elapsed.as_secs_f64().max(1e-9);
     assert!(
         growth < MAX_GROWTH,
-        "expanding {LARGE_ENTRIES} entries took {large_elapsed:?} against \
-         {small_elapsed:?} for {SMALL_ENTRIES} ({growth:.2}x): a \
-         {SCALE_FACTOR}x directory must not cost {MAX_GROWTH}x or more at \
-         one-entry pagination granularity"
+        "expanding {} entries took {:?} against {:?} for {} ({growth:.2}x): a \
+         {SCALE_FACTOR}x directory must not cost {MAX_GROWTH}x or more at one-entry \
+         pagination granularity",
+        large.entries,
+        large.elapsed,
+        small.elapsed,
+        small.entries
     );
 }
