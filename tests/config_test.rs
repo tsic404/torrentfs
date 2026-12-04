@@ -28,7 +28,7 @@ fn test_load_default_config_is_all_none() {
 }
 
 #[test]
-fn test_load_config_with_rate_limits() {
+fn rate_limit_section__parses_configured_values() {
     let toml = r#"
 [rate_limits]
 download_rate_limit = 1048576
@@ -40,7 +40,7 @@ upload_rate_limit = 524288
 }
 
 #[test]
-fn test_load_config_with_disk_io() {
+fn disk_io_section__parses_configured_values() {
     let toml = r#"
 [disk_io]
 disk_io_write_mode = 1
@@ -54,7 +54,7 @@ file_pool_size = 40
 }
 
 #[test]
-fn test_load_config_with_proxy_type() {
+fn proxy_type_canonical_key__parses_configured_value() {
     let toml = r#"
 [proxy]
 type = "socks5"
@@ -64,7 +64,7 @@ type = "socks5"
 }
 
 #[test]
-fn test_load_config_with_proxy_type_alias() {
+fn proxy_type_alias__parses_the_same_value() {
     let toml = r#"
 [proxy]
 proxy_type = "socks5"
@@ -201,7 +201,7 @@ fn test_config_check_accepts_legal_proxy_type() {
 }
 
 #[test]
-fn test_load_config_with_multiple_sections() {
+fn multi_section_config__parses_each_configured_value() {
     let toml = r#"
 [connections]
 listen_interfaces = "0.0.0.0:6881"
@@ -631,7 +631,7 @@ fn test_config_check_accepts_i32_max_connections() {
 }
 
 #[test]
-fn test_config_to_settings_json() {
+fn to_settings_json__emits_the_configured_keys() {
     let toml = r#"
 [connections]
 listen_interfaces = "0.0.0.0:6881"

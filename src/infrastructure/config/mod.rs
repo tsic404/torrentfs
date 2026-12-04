@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_minimal_config() {
+    fn minimal_config__parses_configured_values_and_leaves_others_none() {
         let toml_str = r#"
 [connections]
 listen_interfaces = "0.0.0.0:6881"
@@ -478,7 +478,7 @@ enabled = true
     }
 
     #[test]
-    fn test_settings_json_with_values() {
+    fn to_settings_json__emits_configured_values() {
         let toml_str = r#"
 [connections]
 listen_interfaces = "0.0.0.0:6881"
@@ -498,7 +498,7 @@ enabled = true
     }
 
     #[test]
-    fn test_config_from_file() {
+    fn config_from_file__parses_configured_values() {
         let dir = tempfile::TempDir::new().unwrap();
         let config_path = dir.path().join("config.toml");
         std::fs::write(
@@ -564,7 +564,7 @@ lsd_enabled = false
     }
 
     #[test]
-    fn test_read_timeout_config() {
+    fn read_timeout_config__resolves_default_and_configured_seconds() {
         // Default: read_timeout_secs unset → resolves to DEFAULT_READ_TIMEOUT_SECS (60).
         let default_config = TorrentfsConfig::default_config();
         assert_eq!(
@@ -591,7 +591,7 @@ read_timeout_secs = 10
     }
 
     #[test]
-    fn test_peer_discovery_wait_config() {
+    fn peer_discovery_wait_config__resolves_default_and_configured_seconds() {
         // Default: unset → the shipped discovery window, long enough to cover
         // a cold mount's first announce.
         let default_config = TorrentfsConfig::default_config();
@@ -616,7 +616,7 @@ read_timeout_secs = 10
     }
 
     #[test]
-    fn test_peer_wait_cap_config() {
+    fn peer_wait_cap_config__resolves_cap_or_none() {
         // Default: unset → no extra cap, so the discovery window stays the one
         // the read timeout and `peer_discovery_wait_secs` agree on.
         let default_config = TorrentfsConfig::default_config();
@@ -636,7 +636,7 @@ read_timeout_secs = 10
     }
 
     #[test]
-    fn test_no_seeder_read_timeout_config() {
+    fn no_seeder_read_timeout_config__resolves_default_and_configured_seconds() {
         // Default: unset → the shipped no-seeder piece-wait window.
         let default_config = TorrentfsConfig::default_config();
         assert_eq!(

@@ -3,20 +3,20 @@ use rusqlite::Connection;
 use tempfile::{NamedTempFile, TempDir};
 
 #[test]
-fn test_open_in_memory() {
+fn open_in_memory__succeeds() {
     let db = Database::open_in_memory();
     assert!(db.is_ok());
 }
 
 #[test]
-fn test_insert_and_get_torrent() {
+fn insert_torrent__get_by_source_path_returns_the_same_fields() {
     let mut db = Database::open_in_memory().unwrap();
 
     let result = db
         .insert_torrent(
             "test/path",
             "Test Torrent",
-            "Test Torrent",
+            "Test Torrent.torrent",
             1024,
             "abc123",
             5,
@@ -25,14 +25,17 @@ fn test_insert_and_get_torrent() {
     assert_eq!(result, InsertTorrentResult::Inserted(1));
 
     let torrent = db.get_torrent_by_source_path("test/path").unwrap().unwrap();
+    assert_eq!(torrent.source_path, "test/path");
     assert_eq!(torrent.name, "Test Torrent");
+    assert_eq!(torrent.filename, "Test Torrent.torrent");
+    assert_eq!(torrent.info_hash, "abc123");
     assert_eq!(torrent.total_size, 1024);
     assert_eq!(torrent.file_count, 5);
     assert_eq!(torrent.status, TorrentStatus::Pending);
 }
 
 #[test]
-fn test_same_info_hash_different_source_path() {
+fn same_info_hash_across_source_paths__keeps_separate_rows() {
     let mut db = Database::open_in_memory().unwrap();
 
     let result1 = db
@@ -295,7 +298,7 @@ fn test_overwrite_releases_orphaned_info_hash() {
 }
 
 #[test]
-fn test_duplicate_source_path_and_filename() {
+fn duplicate_source_and_filename__returns_duplicate_but_a_new_filename_inserts() {
     let mut db = Database::open_in_memory().unwrap();
 
     // Same source_path + same filename → Duplicate
@@ -314,7 +317,7 @@ fn test_duplicate_source_path_and_filename() {
 }
 
 #[test]
-fn test_torrent_status() {
+fn set_torrent_status__get_by_id_reflects_each_new_status() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -345,7 +348,7 @@ fn test_torrent_status() {
 }
 
 #[test]
-fn test_torrent_data() {
+fn set_torrent_data__get_by_id_returns_the_same_bytes() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -372,7 +375,7 @@ fn test_torrent_data() {
 }
 
 #[test]
-fn test_get_torrents_by_status() {
+fn get_torrents_by_status__returns_only_matching_rows() {
     let mut db = Database::open_in_memory().unwrap();
 
     let id1 = match db
@@ -389,7 +392,7 @@ fn test_get_torrents_by_status() {
         InsertTorrentResult::Inserted(id) => id,
         _ => panic!("Expected Inserted"),
     };
-    let _id3 = match db
+    let id3 = match db
         .insert_torrent("path3", "T3", "T3", 300, "hash3", 1)
         .unwrap()
     {
@@ -403,18 +406,24 @@ fn test_get_torrents_by_status() {
 
     let pending = db.get_torrents_by_status(&TorrentStatus::Pending).unwrap();
     assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, id3);
+    assert_eq!(pending[0].name, "T3");
 
     let downloading = db
         .get_torrents_by_status(&TorrentStatus::Downloading)
         .unwrap();
     assert_eq!(downloading.len(), 1);
+    assert_eq!(downloading[0].id, id1);
+    assert_eq!(downloading[0].name, "T1");
 
     let seeding = db.get_torrents_by_status(&TorrentStatus::Seeding).unwrap();
     assert_eq!(seeding.len(), 1);
+    assert_eq!(seeding[0].id, id2);
+    assert_eq!(seeding[0].name, "T2");
 }
 
 #[test]
-fn test_insert_files() {
+fn insert_files__get_files_by_torrent_returns_every_entry() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -447,7 +456,7 @@ fn test_insert_files() {
 }
 
 #[test]
-fn test_file_path_field_populated() {
+fn inserted_files__record_the_full_relative_path() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -490,7 +499,7 @@ fn test_file_path_field_populated() {
 }
 
 #[test]
-fn test_get_subdirectory_ids() {
+fn torrent_directories_by_parent__returns_the_two_root_subdirectories() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -521,7 +530,7 @@ fn test_get_subdirectory_ids() {
 }
 
 #[test]
-fn test_delete_torrent_cascade() {
+fn delete_torrent__removes_the_row_and_its_files() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -548,7 +557,7 @@ fn test_delete_torrent_cascade() {
 }
 
 #[test]
-fn test_get_files_in_directory() {
+fn get_files_in_directory__returns_direct_children_only() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -569,6 +578,10 @@ fn test_get_files_in_directory() {
             size: 200,
         },
         FileEntry {
+            path: "dir1/sub/nested.txt".to_string(),
+            size: 50,
+        },
+        FileEntry {
             path: "file3.txt".to_string(),
             size: 300,
         },
@@ -582,7 +595,13 @@ fn test_get_files_in_directory() {
     let dir1 = dirs.iter().find(|d| d.name == "dir1").unwrap();
 
     let dir_files = db.get_files_in_directory(dir1.id).unwrap();
-    assert_eq!(dir_files.len(), 2);
+    let mut names: Vec<&str> = dir_files.iter().map(|f| f.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["file1.txt", "file2.txt"],
+        "a nested descendant must not be listed as a direct child"
+    );
 }
 
 /// `get_torrent_file_by_name` must resolve a name *within* the requested
@@ -771,7 +790,7 @@ fn test_open_adds_name_lookup_index_to_pre_v7_database() {
 }
 
 #[test]
-fn test_get_all_files_under_directory() {
+fn get_all_files_under_directory__returns_the_whole_subtree() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -805,7 +824,7 @@ fn test_get_all_files_under_directory() {
 }
 
 #[test]
-fn test_persistence() {
+fn file_backed_database__reopen_keeps_the_torrent() {
     let temp_file = NamedTempFile::new().unwrap();
     let path = temp_file.path();
 
@@ -824,7 +843,7 @@ fn test_persistence() {
 }
 
 #[test]
-fn test_get_torrent_by_info_hash() {
+fn get_torrent_by_info_hash__returns_the_matching_row() {
     let mut db = Database::open_in_memory().unwrap();
 
     db.insert_torrent("path1", "Test", "Test", 1024, "abc123", 1)
@@ -835,7 +854,7 @@ fn test_get_torrent_by_info_hash() {
 }
 
 #[test]
-fn test_get_all_torrents() {
+fn get_all_torrents__returns_every_inserted_row() {
     let mut db = Database::open_in_memory().unwrap();
 
     db.insert_torrent("path1", "Torrent 1", "Torrent 1", 1024, "hash1", 1)
@@ -848,7 +867,7 @@ fn test_get_all_torrents() {
 }
 
 #[test]
-fn test_nested_directory_structure() {
+fn nested_file_path__is_stored_as_one_file_entry() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -871,7 +890,7 @@ fn test_nested_directory_structure() {
 }
 
 #[test]
-fn test_get_torrents_by_source_path() {
+fn get_torrents_by_source_path__returns_only_that_path() {
     let mut db = Database::open_in_memory().unwrap();
 
     db.insert_torrent("path1", "Torrent 1", "Torrent 1", 1024, "hash1", 1)
@@ -890,7 +909,7 @@ fn test_get_torrents_by_source_path() {
 }
 
 #[test]
-fn test_get_torrents_by_source_path_prefix() {
+fn get_torrents_by_source_path_prefix__includes_descendants_and_matches_underscores_literally() {
     let mut db = Database::open_in_memory().unwrap();
 
     // Insert torrents at various source_path hierarchy levels
@@ -945,7 +964,7 @@ fn test_get_torrents_by_source_path_prefix() {
 }
 
 #[test]
-fn test_get_source_path_prefixes() {
+fn get_source_path_prefixes__returns_the_next_path_segments() {
     let mut db = Database::open_in_memory().unwrap();
 
     db.insert_torrent("a/b", "Torrent 1", "Torrent 1", 1024, "hash1", 1)
@@ -1066,7 +1085,7 @@ fn test_delete_metadata_directory() {
 }
 
 #[test]
-fn test_get_root_files() {
+fn get_root_files__returns_only_top_level_entries() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -1095,11 +1114,18 @@ fn test_get_root_files() {
     db.insert_files(torrent_id, &files).unwrap();
 
     let root_files = db.get_root_files(torrent_id).unwrap();
-    assert_eq!(root_files.len(), 2);
+
+    let mut names: Vec<&str> = root_files.iter().map(|f| f.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["file1.txt", "file2.txt"],
+        "nested files must not appear at the torrent root"
+    );
 }
 
 #[test]
-fn test_get_torrent_directory() {
+fn get_torrent_directory__returns_the_named_directory_row() {
     let mut db = Database::open_in_memory().unwrap();
 
     let torrent_id = match db
@@ -1339,7 +1365,7 @@ fn test_insert_torrent_with_files_duplicate() {
 }
 
 #[test]
-fn test_rename_torrent() {
+fn rename_torrent__updates_filename_and_clears_the_old_lookup() {
     let mut db = Database::open_in_memory().unwrap();
 
     // Insert a torrent
@@ -1383,7 +1409,7 @@ fn test_rename_torrent() {
 }
 
 #[test]
-fn test_rename_torrent_cross_directory() {
+fn rename_torrent_across_directories__moves_the_source_path() {
     let mut db = Database::open_in_memory().unwrap();
 
     // Insert a torrent in "path1"
@@ -1426,7 +1452,7 @@ fn test_rename_torrent_cross_directory() {
 }
 
 #[test]
-fn test_rename_metadata_directory() {
+fn rename_metadata_directory__renames_descendants_and_repoints_source_paths() {
     let mut db = Database::open_in_memory().unwrap();
 
     // Create metadata directories: "movies" and "movies/action"
@@ -1461,7 +1487,7 @@ fn test_rename_metadata_directory() {
 }
 
 #[test]
-fn test_rename_metadata_directory_simple() {
+fn rename_metadata_directory_flat__renames_the_directory_and_source_path() {
     let mut db = Database::open_in_memory().unwrap();
 
     // Create metadata directory "old_dir"
@@ -1515,7 +1541,7 @@ fn test_rename_metadata_directory_persists() {
 }
 
 #[test]
-fn test_rename_metadata_directory_nested_torrents() {
+fn rename_metadata_directory_parent__repoints_every_nested_torrent() {
     let mut db = Database::open_in_memory().unwrap();
 
     // Create "a/b" and "a/c"
@@ -1539,7 +1565,7 @@ fn test_rename_metadata_directory_nested_torrents() {
 }
 
 #[test]
-fn test_rename_metadata_directory_underscore_in_name() {
+fn rename_metadata_directory__treats_an_underscore_literally() {
     let mut db = Database::open_in_memory().unwrap();
 
     // Create "a_b/c" and "aXb/d" — the underscore in "a_b" must be literal,

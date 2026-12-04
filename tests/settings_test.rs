@@ -40,13 +40,13 @@ fn assert_setting(session: &Session, key: &str, expected: bool) {
 }
 
 #[test]
-fn session_new_works() {
+fn session_new_with_default_config__opens_successfully() {
     let config = TorrentfsConfig::default_config();
     let _session = Session::new(&config).unwrap();
 }
 
 #[test]
-fn get_bool_setting_with_explicit_config() {
+fn explicit_config__bool_settings_read_back_configured_values() {
     let config = non_default_config();
     let session = Session::new(&config).unwrap();
     assert_setting(&session, "allow_multiple_connections_per_ip", true);
@@ -92,7 +92,7 @@ fn proxy_type_maps_to_libtorrent_proxy_type_with_custom_storage() {
 }
 
 #[test]
-fn proxy_host_port_reach_libtorrent() {
+fn proxy_host_and_port__read_back_from_the_session() {
     let mut config = TorrentfsConfig::default_config();
     config.proxy.proxy_type = Some("socks5".to_string());
     config.proxy.host = Some("127.0.0.1".to_string());
@@ -138,7 +138,7 @@ fn handshake_client_version_reaches_libtorrent() {
 }
 
 #[test]
-fn settings_work_with_custom_storage_session() {
+fn custom_storage_session__applies_configured_bool_settings() {
     let dir = tempfile::TempDir::new().unwrap();
     with_large_stack(move || {
         let config = non_default_config();

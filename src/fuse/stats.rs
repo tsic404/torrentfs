@@ -1290,7 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn test_piece_marker_semantics() {
+    fn piece_marker__maps_each_piece_state_to_its_token() {
         // Downloaded, never accessed → `[x]`
         assert_eq!(
             piece_marker(&PieceStatus {
@@ -1707,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_stats_is_wrapper() {
+    fn generate_stats__renders_the_same_text_as_generate_global_stats() {
         let global = generate_global_stats(
             Duration::from_secs(0),
             &None,
@@ -2517,7 +2517,7 @@ mod tests {
     }
 
     #[test]
-    fn test_has_cached_piece() {
+    fn has_cached_piece__true_only_when_a_piece_is_cached() {
         let pieces = [
             PieceStatus {
                 priority: 0,
@@ -2536,7 +2536,7 @@ mod tests {
     }
 
     #[test]
-    fn test_has_active_reader() {
+    fn has_active_reader__true_only_for_a_nonzero_priority_piece() {
         let pieces = [
             PieceStatus {
                 priority: 0,
