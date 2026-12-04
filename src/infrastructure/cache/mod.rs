@@ -1506,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_manager_basic() -> TorrentResult<()> {
+    fn fresh_cache__counts_a_new_piece_and_reports_it_present() -> TorrentResult<()> {
         let temp_dir = TempDir::new().unwrap();
         let mut cache = CacheManager::new(temp_dir.path(), 1024 * 1024)?;
 
@@ -1648,7 +1648,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lru_eviction() -> TorrentResult<()> {
+    fn cache_over_budget__evicts_the_least_recently_used_piece() -> TorrentResult<()> {
         let temp_dir = TempDir::new().unwrap();
         let mut cache = CacheManager::new(temp_dir.path(), 250)?;
 
@@ -1687,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn test_persistence_across_restart() -> TorrentResult<()> {
+    fn cache_metadata__survives_restart_and_reports_the_piece() -> TorrentResult<()> {
         let temp_dir = TempDir::new().unwrap();
 
         {

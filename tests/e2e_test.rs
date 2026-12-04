@@ -30,7 +30,7 @@ fn hashlib_sha1(data: &[u8]) -> [u8; 20] {
 }
 
 #[test]
-fn test_torrent_info_from_bytes() {
+fn torrent_info_from_bytes__reports_name_size_and_file_count() {
     let (torrent_data, _) = create_test_torrent();
 
     let result = TorrentInfo::from_bytes(torrent_data.clone());
