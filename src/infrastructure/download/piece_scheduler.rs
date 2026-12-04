@@ -84,7 +84,8 @@ impl PiecePriorityConfig {
 pub struct PieceStatus {
     /// Current piece priority (0 = not wanted).
     pub priority: i32,
-    /// Whether the piece is present in the disk cache (downloaded).
+    /// Whether the piece is a verified, usable cache hit — not a recorded
+    /// partial or unpublished piece (which only counts toward occupancy).
     pub is_cached: bool,
     /// Number of times the cached piece has been accessed.
     pub hit_count: u64,
