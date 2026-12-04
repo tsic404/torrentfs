@@ -16,9 +16,11 @@ pub use base::{
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,6 +66,83 @@ impl Drop for WaveSlot {
     fn drop(&mut self) {
         ACTIVE_TESTS.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+// ── Fixed loopback ports for peers that dial in ─────────────────────────────
+
+/// Lowest number handed out by [`reserve_tcp_port`].
+const PORT_POOL_START: u16 = 20_000;
+
+/// Cursor over the pool: each reservation starts at the next number.
+static NEXT_PORT: AtomicUsize = AtomicUsize::new(0);
+
+/// Ports a live test is still holding.
+static CLAIMED_PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+/// A loopback port owned by one test for its whole body.
+pub struct ReservedPort {
+    port: u16,
+}
+
+impl ReservedPort {
+    /// The number to put in `listen_interfaces` and dial.
+    pub fn get(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for ReservedPort {
+    fn drop(&mut self) {
+        if let Ok(mut claimed) = CLAIMED_PORTS.lock() {
+            claimed.remove(&self.port);
+        }
+    }
+}
+
+/// Reserve a loopback port no other test in this process can hold.
+///
+/// Probing `127.0.0.1:0` and releasing the socket puts the port back into the
+/// kernel's ephemeral pool: a session configured with `:0` (every harness
+/// session here) may be handed that number before the engine binds it, and
+/// the external peer then talks to that session instead — its handshake is
+/// reset because the info hash is unknown.  Numbers come from below the
+/// ephemeral range, which `bind(0)` never returns, and stay claimed until the
+/// test's guard is dropped.
+pub fn reserve_tcp_port() -> ReservedPort {
+    let pool_end = ephemeral_port_floor().max(PORT_POOL_START + 1);
+    let span = usize::from(pool_end - PORT_POOL_START);
+    loop {
+        let offset = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % span;
+        let port = PORT_POOL_START + offset as u16;
+        let mut claimed = match CLAIMED_PORTS.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if claimed.contains(&port) {
+            continue;
+        }
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => {
+                // The probe only proves the number is free; the claim above
+                // keeps it out of every other test until the engine binds it.
+                drop(listener);
+                claimed.insert(port);
+                return ReservedPort { port };
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+/// First port the kernel hands out to `bind(0)` on this host.
+fn ephemeral_port_floor() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| {
+            let low = range.split_whitespace().next()?;
+            low.parse().ok()
+        })
+        .unwrap_or(32_768)
 }
 
 /// The single-piece fixture torrent, under a `name` unique to one test.

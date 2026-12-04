@@ -7,9 +7,8 @@
 //! observation is a foreign client, not another libtorrent instance. The
 //! failure is made permanent by a directory at the piece's final path.
 
-use crate::common::{base, wave_slot};
+use crate::common::{base, reserve_tcp_port, wave_slot};
 use crate::wire_peer;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,14 +31,6 @@ fn quiet_config() -> torrentfs::TorrentfsConfig {
     config.timeouts.read_timeout_secs = Some(20);
     config.timeouts.no_seeder_read_timeout_secs = Some(5);
     config
-}
-
-fn reserve_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind probe port")
-        .local_addr()
-        .expect("probe addr")
-        .port()
 }
 
 fn final_piece_path(piece_dir: &PathBuf, hash: &str, index: usize) -> PathBuf {
@@ -112,7 +103,7 @@ fn tc_seeding_04_peer_sees_only_published_pieces() {
     let piece_dir = cache_dir.join(&info_hash_hex);
     let listen_port = reserve_tcp_port();
     let mut config = quiet_config();
-    config.connections.listen_interfaces = Some(format!("127.0.0.1:{listen_port}"));
+    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port.get()));
     let engine = DownloadEngine::new(cache_root.path(), &config).expect("engine");
     engine
         .ensure_handle(Arc::clone(&info))
@@ -144,7 +135,7 @@ fn tc_seeding_04_peer_sees_only_published_pieces() {
     }
 
     // After publication: announced, served, upload counter grows.
-    let declared = read_declared(listen_port, info_hash, content.len(), piece_len)
+    let declared = read_declared(listen_port.get(), info_hash, content.len(), piece_len)
         .expect("peer could not read the post-publication bitfield");
     assert!(
         declared.contains(&0) && declared.contains(&1),
@@ -152,7 +143,7 @@ fn tc_seeding_04_peer_sees_only_published_pieces() {
     );
     let uploaded_before = engine.snapshot_stats().total_uploaded;
     let served = wire_peer::request_piece(
-        listen_port,
+        listen_port.get(),
         info_hash,
         content.len(),
         piece_len,
@@ -193,14 +184,14 @@ fn tc_seeding_04_peer_sees_only_published_pieces() {
         }
     }
     assert!(blocked.is_dir(), "the failed piece left a published file");
-    let declared = read_declared(listen_port, info_hash, content.len(), piece_len)
+    let declared = read_declared(listen_port.get(), info_hash, content.len(), piece_len)
         .expect("peer could not read the failure bitfield");
     assert!(
         !declared.contains(&1),
         "the failed piece is still announced: {declared:?}"
     );
     let after_failure = wire_peer::request_piece(
-        listen_port,
+        listen_port.get(),
         info_hash,
         content.len(),
         piece_len,

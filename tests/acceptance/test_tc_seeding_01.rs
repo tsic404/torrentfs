@@ -7,10 +7,10 @@
 //! instance uploaded the correct bytes to the swarm.
 
 use crate::common::{
-    build_multipiece_torrent_pieces, local_test_config, unique_torrent, wave_slot, TestHarness,
+    build_multipiece_torrent_pieces, local_test_config, reserve_tcp_port, unique_torrent,
+    wave_slot, TestHarness,
 };
 use crate::wire_peer;
-use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -148,7 +148,7 @@ fn tc_seeding_01_external_peer_pulls_cached_pieces() {
     config.local_discovery.upnp_enabled = Some(false);
     config.local_discovery.natpmp_enabled = Some(false);
     let listen_port = reserve_tcp_port();
-    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port));
+    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port.get()));
 
     let cache_dir = tempfile::TempDir::new().expect("Failed to create cache dir");
     let engine = torrentfs::download::DownloadEngine::new(cache_dir.path(), &config)
@@ -204,7 +204,7 @@ fn tc_seeding_01_external_peer_pulls_cached_pieces() {
 
     let uploaded_before = engine.snapshot_stats().total_uploaded;
     let pulled = wire_peer::pull_all(
-        listen_port,
+        listen_port.get(),
         info_hash,
         harness.file_content.len(),
         info.piece_length() as usize,
@@ -259,7 +259,7 @@ fn tc_seeding_01_cached_pieces_are_advertised_after_restart() {
     config.local_discovery.upnp_enabled = Some(false);
     config.local_discovery.natpmp_enabled = Some(false);
     let listen_port = reserve_tcp_port();
-    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port));
+    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port.get()));
 
     let cache_dir = tempfile::TempDir::new().expect("Failed to create cache dir");
     let info = Arc::new(
@@ -323,7 +323,7 @@ fn tc_seeding_01_cached_pieces_are_advertised_after_restart() {
 
     let uploaded_before = engine.snapshot_stats().total_uploaded;
     let pulled = wire_peer::pull_all(
-        listen_port,
+        listen_port.get(),
         info_hash,
         harness.file_content.len(),
         info.piece_length() as usize,
@@ -374,7 +374,7 @@ fn tc_seeding_01_partial_cache_is_not_broadcast_when_true_is_downgraded() {
     config.local_discovery.natpmp_enabled = Some(false);
     config.misc.disable_hash_checks = Some(true);
     let listen_port = reserve_tcp_port();
-    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port));
+    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port.get()));
 
     let cache_dir = tempfile::TempDir::new().expect("Failed to create cache dir");
     let info = Arc::new(
@@ -496,7 +496,7 @@ fn tc_seeding_01_partial_cache_is_not_broadcast_when_true_is_downgraded() {
     }
 
     let (declared, data) = wire_peer::pull_declared(
-        listen_port,
+        listen_port.get(),
         info_hash,
         full_len,
         piece_len,
@@ -516,15 +516,4 @@ fn tc_seeding_01_partial_cache_is_not_broadcast_when_true_is_downgraded() {
     );
 
     engine.shutdown();
-}
-
-/// Reserve a loopback port by binding and immediately releasing it. The daemon
-/// session needs a known port: unlike the downloader-side tests it must be
-/// reachable at a fixed address.
-fn reserve_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("Failed to bind a probe port")
-        .local_addr()
-        .expect("Failed to read the probe port")
-        .port()
 }

@@ -8,8 +8,7 @@
 //! same way. Only the second piece is blocked; the first is downloaded and
 //! published normally, which gives the prefix read its data.
 
-use crate::common::{base, errno, wave_slot};
-use std::net::TcpListener;
+use crate::common::{base, errno, reserve_tcp_port, wave_slot};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,14 +31,6 @@ fn quiet_config() -> torrentfs::TorrentfsConfig {
     config.timeouts.read_timeout_secs = Some(20);
     config.timeouts.no_seeder_read_timeout_secs = Some(5);
     config
-}
-
-fn reserve_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind probe port")
-        .local_addr()
-        .expect("probe addr")
-        .port()
 }
 
 fn final_piece_path(cache_dir: &Path, hash: &str, index: usize) -> std::path::PathBuf {
@@ -65,7 +56,7 @@ fn tc_cache_09_failed_piece_reads_eio_and_published_prefix_stays_readable() {
     let cache_dir = cache_root.path().join("pieces");
     std::fs::create_dir_all(&cache_dir).expect("create cache dir");
     let listen_port = reserve_tcp_port();
-    config.connections.listen_interfaces = Some(format!("127.0.0.1:{listen_port}"));
+    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port.get()));
     let engine = DownloadEngine::new(cache_root.path(), &config).expect("engine");
     engine
         .ensure_handle(Arc::clone(&info))
