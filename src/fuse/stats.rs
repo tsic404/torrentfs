@@ -409,13 +409,14 @@ fn piece_marker(status: &PieceStatus) -> String {
     }
 }
 
-/// Download progress `[0.0, 1.0]` from actual cached pieces. libtorrent's
+/// Download progress `[0.0, 1.0]` from verified, usable pieces. libtorrent's
 /// `status.progress` is unreliable under the custom `PieceStorageDiskIO`
 /// backend — its piece bitmap can report 1.0 even when nothing is downloaded,
 /// because `async_check_files` reports success without feeding the bitmap back
 /// and `async_hash` failures count as "not present". Recompute from the
-/// authoritative `is_cached` snapshot so `.stats` never shows 100% while
-/// reads still time out waiting for pieces.
+/// authoritative verified snapshot (a record only counts once its piece is
+/// published/validated) so `.stats` never shows 100% while reads still time
+/// out waiting for pieces.
 fn piece_progress(pieces: &[PieceStatus]) -> f64 {
     if pieces.is_empty() {
         return 0.0;
@@ -424,11 +425,12 @@ fn piece_progress(pieces: &[PieceStatus]) -> f64 {
     cached as f64 / pieces.len() as f64
 }
 
-/// Downloaded bytes from actual cached pieces. libtorrent's `status.total_done`
-/// is unreliable under the custom `PieceStorageDiskIO` backend for the same
-/// reason as [`piece_progress`]: the piece bitmap is never fed back, so
-/// `total_done` stays 0 after caching. Recompute from the authoritative
-/// `is_cached` snapshot so `.stats` shows non-zero Downloaded once cached.
+/// Downloaded bytes from verified, usable pieces. libtorrent's
+/// `status.total_done` is unreliable under the custom `PieceStorageDiskIO`
+/// backend for the same reason as [`piece_progress`]: the piece bitmap is
+/// never fed back, so `total_done` stays 0 after caching. Recompute from the
+/// authoritative verified snapshot so Downloaded never counts partial or
+/// unpublished bytes that only occupy cache space.
 fn piece_downloaded(pieces: &[PieceStatus], piece_length: u64) -> u64 {
     if pieces.is_empty() || piece_length == 0 {
         return 0;
@@ -437,17 +439,18 @@ fn piece_downloaded(pieces: &[PieceStatus], piece_length: u64) -> u64 {
     cached * piece_length
 }
 
-/// Whether a torrent is fully downloaded, judged by **actual** piece
-/// availability (`is_cached`). Returns `false` for an empty piece list — no
-/// pieces means the snapshot is absent or the torrent has no content, neither
-/// of which counts as a completed download.
+/// Whether a torrent is fully downloaded, judged by **verified, usable**
+/// pieces (`is_cached`). A recorded partial or unpublished piece does not
+/// count — reads that need it still fail. Returns `false` for an empty piece
+/// list — no pieces means the snapshot is absent or the torrent has no
+/// content, neither of which counts as a completed download.
 fn is_download_complete(pieces: &[PieceStatus]) -> bool {
     !pieces.is_empty() && pieces.iter().all(|p| p.is_cached)
 }
 
-/// Whether any piece is cached (`is_cached`) — the torrent has already
-/// pulled down some bytes. Partial progress, distinct from the all-cached
-/// state covered by [`is_download_complete`].
+/// Whether any piece is a verified cache hit (`is_cached`) — the torrent has
+/// already pulled down and published some bytes. Partial progress, distinct
+/// from the all-cached state covered by [`is_download_complete`].
 fn has_cached_piece(pieces: &[PieceStatus]) -> bool {
     pieces.iter().any(|p| p.is_cached)
 }
@@ -2685,6 +2688,88 @@ mod tests {
         assert!(
             !out.contains("handle"),
             "the block must not name a cause it cannot establish, got:\n{out}"
+        );
+    }
+
+    /// `.stats` counts a torrent complete only on pieces a read can actually
+    /// serve.  A piece recorded from partial on-disk bytes — a publish that
+    /// never completed — is cache occupancy, not a usable cache hit: reads
+    /// that need it still answer `EIO`, so progress and status must not claim
+    /// it is downloaded.
+    #[test]
+    fn unverified_pieces_do_not_complete_the_torrent() {
+        use crate::infrastructure::config::TorrentfsConfig;
+        use crate::infrastructure::download::DownloadEngine;
+
+        let cache_dir = tempfile::TempDir::new().expect("cache dir");
+        let mut config = TorrentfsConfig::default_config();
+        config.dht.enabled = Some(false);
+        config.local_discovery.lsd_enabled = Some(false);
+        config.connections.listen_interfaces = Some("127.0.0.1:0".to_string());
+        let engine = DownloadEngine::new(cache_dir.path(), &config).expect("engine");
+
+        let info_hash = "abcdef0123456789abcdef0123456789abcdef01";
+        const PIECE_LENGTH: u64 = 16 * 1024;
+        let key = |piece: i32| format!("{info_hash}:piece:{piece}");
+        {
+            let cache = engine.cache_manager();
+            let mut cache = cache.lock().expect("cache");
+            // Piece 0 was published and verified: a real cache hit.
+            let path = cache.ensure_piece_dir(&key(0)).expect("piece 0 path");
+            std::fs::write(&path, vec![0xA5u8; PIECE_LENGTH as usize]).expect("write piece 0");
+            cache
+                .add_piece(&key(0), PIECE_LENGTH)
+                .expect("register piece 0");
+            // Piece 1 holds partial bytes from a publish that failed: the
+            // record exists for cache occupancy, but the piece is not usable.
+            let path = cache.ensure_piece_dir(&key(1)).expect("piece 1 path");
+            std::fs::write(&path, vec![0x5Au8; 4096]).expect("write piece 1");
+            cache
+                .register_incomplete_piece(&key(1), 4096)
+                .expect("register partial piece 1");
+        }
+
+        let pieces = engine
+            .get_pieces_status(info_hash, 2)
+            .expect("piece snapshot");
+        assert!(pieces[0].is_cached, "the published piece must stay cached");
+        assert!(
+            !pieces[1].is_cached,
+            "an unverified piece must not count as cached availability"
+        );
+        assert!(
+            (piece_progress(&pieces) - 0.5).abs() < f64::EPSILON,
+            "an unverified piece must not count as downloaded progress"
+        );
+        assert!(!is_download_complete(&pieces));
+        assert!(!has_cached_piece(&pieces[1..]));
+        assert!(
+            piece_downloaded(&pieces, PIECE_LENGTH) < 2 * PIECE_LENGTH,
+            "Downloaded must not claim bytes of an unverified piece"
+        );
+        assert_eq!(
+            display_status(&TorrentStatus::Seeding, Some(&pieces)),
+            TorrentStatus::Downloading,
+            "a torrent with an unverified piece is still downloading"
+        );
+
+        // Recovery: the later successful publish verifies the piece, and the
+        // torrent reports complete again.
+        {
+            let cache = engine.cache_manager();
+            let mut cache = cache.lock().expect("cache");
+            cache
+                .add_piece(&key(1), PIECE_LENGTH)
+                .expect("register piece 1");
+        }
+        let pieces = engine
+            .get_pieces_status(info_hash, 2)
+            .expect("piece snapshot");
+        assert!(is_download_complete(&pieces));
+        assert_eq!(piece_progress(&pieces), 1.0);
+        assert_eq!(
+            display_status(&TorrentStatus::Downloading, Some(&pieces)),
+            TorrentStatus::Seeding
         );
     }
 }

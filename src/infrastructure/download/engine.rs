@@ -3674,6 +3674,10 @@ impl EngineState {
         }
     }
 
+    /// Piece statuses for `.stats`.  A piece counts as cached only when it is a
+    /// verified cache hit: a recorded partial or unpublished piece occupies
+    /// cache bytes but cannot serve reads, so it must not complete the
+    /// torrent.
     fn build_pieces_status(
         &self,
         info_hash: &str,
@@ -3688,7 +3692,7 @@ impl EngineState {
         let mut result = Vec::with_capacity(num_pieces as usize);
         for p in 0..num_pieces {
             let piece_key = PieceStore::piece_key(info_hash, p);
-            let is_cached = cache.has_piece(&piece_key);
+            let is_cached = cache.is_piece_available(&piece_key);
             let hit_count = if is_cached {
                 cache.piece_hit_count(&piece_key)
             } else {

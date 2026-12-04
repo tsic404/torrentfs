@@ -1218,6 +1218,16 @@ impl CacheManager {
         self.verified_piece_keys.contains(piece_key)
     }
 
+    /// Whether the piece is a usable cache hit: registered **and** verified
+    /// (published, or re-verified after a restart).
+    ///
+    /// A metadata record alone is download progress, not availability: partial
+    /// pieces and pieces whose publication failed keep their record so cache
+    /// occupancy reflects the bytes on disk, but reads cannot serve them.
+    pub fn is_piece_available(&self, piece_key: &str) -> bool {
+        self.has_piece(piece_key) && self.is_piece_verified(piece_key)
+    }
+
     /// Whether the piece is tagged incomplete — the C++ write path is still
     /// filling its file.  Its metadata entry records download progress for
     /// `.stats`; it is not a usable cache hit and must stay wanted.
