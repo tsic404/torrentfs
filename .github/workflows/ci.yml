@@ -16,6 +16,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Container jobs (`debian:sid-slim`, `debian:bookworm-slim`) default their
+# `run:` steps to `sh`, while the test classifier uses bash arrays, `mapfile`
+# and `${PIPESTATUS[0]}`; under `sh` the whole step dies at parse time and the
+# classification never runs.  Pin bash for every step so the interpreter is a
+# reviewed choice instead of a runner default.  `bash` is an essential package
+# in both images.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     name: Cargo Test (${{ matrix.arch }})
@@ -141,8 +151,13 @@ jobs:
           # `cargo test` exits 0 when the filter matches no test, so the exit
           # status alone cannot prove the flake was re-run.  Require a non-empty
           # `test result: ok. N passed` line; an empty retry is a real failure.
+          # The step shell runs with `-e`: capture the retry status explicitly
+          # instead of aborting on the first non-zero pipeline status, so a
+          # retry that failed or ran nothing reaches its own diagnostic below.
+          set +e
           cargo test --locked --workspace --no-fail-fast "${retry[@]}" 2>&1 | tee cargo-test-retry.log
           retry_rc="${PIPESTATUS[0]}"
+          set -e
           retry_ran=0
           if grep -Eq '^test result: ok\. [1-9][0-9]* passed' cargo-test-retry.log; then
             retry_ran=1
