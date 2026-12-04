@@ -221,21 +221,32 @@ fn tc_cache_09_force_recheck_with_a_failed_piece_completes() {
 
     assert!(handle.force_recheck(), "force_recheck was rejected");
 
-    // `force_recheck` first returns to CheckingResumeData and only then runs
-    // the full check; wait for the check itself before judging its outcome.
-    // A piece-1 retry can pause the torrent again (there is no engine here to
-    // keep it running), so clear and resume like the engine does — the check
-    // must still run to completion.
-    let start_deadline = Instant::now() + Duration::from_secs(15);
-    while handle.status().expect("torrent status").state
-        != torrentfs::download::TorrentState::CheckingFiles
-    {
-        handle.clear_error();
-        handle.resume();
-        assert!(Instant::now() < start_deadline, "the recheck never started");
-        std::thread::sleep(Duration::from_millis(50));
+    // `force_recheck` is processed asynchronously: libtorrent clears every
+    // piece bit, reports `CheckingResumeData`, and only then reports
+    // `CheckingFiles` for the check itself. A torrent that is auto-managed is
+    // paused in `CheckingFiles`, so the queued check stays observable until
+    // something resumes it. Do not resume while waiting here: an eager resume
+    // runs this two-piece check in a few milliseconds, faster than any poll
+    // interval that does not burn a core, and the wait would time out although
+    // the check ran and finished (a loaded 4-core runner lost that race). The
+    // deadline is a judgement cap, not the expected wait — the queued state
+    // appears within one disk round trip.
+    let start_deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let state = handle.status().expect("torrent status").state;
+        if state == torrentfs::download::TorrentState::CheckingFiles {
+            break;
+        }
+        assert!(
+            Instant::now() < start_deadline,
+            "the recheck was never queued: state={state:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
-    let finish_deadline = Instant::now() + Duration::from_secs(10);
+    // Now let the check run. A piece-1 retry can pause the torrent again
+    // (there is no engine here to keep it running), so clear and resume like
+    // the engine does — the check must still run to completion.
+    let finish_deadline = Instant::now() + Duration::from_secs(60);
     while handle.status().expect("torrent status").state
         == torrentfs::download::TorrentState::CheckingFiles
     {
@@ -246,7 +257,7 @@ fn tc_cache_09_force_recheck_with_a_failed_piece_completes() {
             "the recheck never finished: the failed piece restarts it from the \
              first piece"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert!(handle.have_piece(0), "the recheck dropped the valid piece");
     assert!(
