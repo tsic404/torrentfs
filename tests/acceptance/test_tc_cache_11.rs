@@ -8,9 +8,8 @@
 //! not match the torrent. A remounted engine must accept only the published
 //! piece, then download and publish the staged one on read.
 
-use crate::common::{base, wave_slot};
+use crate::common::{base, reserve_tcp_port, wave_slot};
 use crate::wire_peer;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,14 +43,6 @@ fn wait_until(timeout: Duration, condition: impl Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(20));
     }
     true
-}
-
-fn reserve_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind probe port")
-        .local_addr()
-        .expect("probe addr")
-        .port()
 }
 
 fn piece_path(piece_dir: &PathBuf, hash: &str, index: usize) -> PathBuf {
@@ -106,7 +97,7 @@ fn tc_cache_11_staged_piece_is_not_reused_after_remount() {
     .expect("write staged piece");
 
     let listen_port = reserve_tcp_port();
-    config.connections.listen_interfaces = Some(format!("127.0.0.1:{listen_port}"));
+    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port.get()));
     let engine = DownloadEngine::new(cache_root.path(), &config).expect("remounted engine");
     engine
         .ensure_handle(Arc::clone(&info))
@@ -129,7 +120,7 @@ fn tc_cache_11_staged_piece_is_not_reused_after_remount() {
 
     // The remount's bitfield declares only the published piece.
     let declared = wire_peer::declared(
-        listen_port,
+        listen_port.get(),
         info_hash,
         content.len(),
         piece_len,

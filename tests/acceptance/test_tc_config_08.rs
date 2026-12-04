@@ -10,9 +10,8 @@
 //! value (engine hash checks on) can reject them. Judgement is made on the
 //! published file and the read result, never on a warning line.
 
-use crate::common::{base, wave_slot};
+use crate::common::{base, reserve_tcp_port, wave_slot};
 use crate::seed_peer::SeedPeer;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,14 +35,6 @@ fn quiet_config() -> torrentfs::TorrentfsConfig {
     config.timeouts.read_timeout_secs = Some(20);
     config.timeouts.no_seeder_read_timeout_secs = Some(2);
     config
-}
-
-fn reserve_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind probe port")
-        .local_addr()
-        .expect("probe addr")
-        .port()
 }
 
 fn wait_until(timeout: Duration, condition: impl Fn() -> bool) -> bool {
@@ -84,7 +75,7 @@ fn tc_config_08_explicit_true_still_rejects_a_mismatched_piece() {
     std::fs::create_dir_all(&cache_dir).expect("create cache dir");
     let listen_port = reserve_tcp_port();
     let mut config = quiet_config();
-    config.connections.listen_interfaces = Some(format!("127.0.0.1:{listen_port}"));
+    config.connections.listen_interfaces = Some(format!("127.0.0.1:{}", listen_port.get()));
     config.misc.disable_hash_checks = Some(true);
     let engine = DownloadEngine::new(cache_root.path(), &config).expect("engine");
     engine
