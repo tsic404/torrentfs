@@ -277,6 +277,32 @@ impl PieceStore {
         Ok(true)
     }
 
+    /// Whether the piece's final file exists as a regular file of exactly its
+    /// expected size — the state a successful publish leaves behind.
+    ///
+    /// The write path stages blocks under a separate name and publishes with
+    /// one rename, so the final path only ever holds a complete piece; the
+    /// size check keeps a truncated file (an outside actor, a crash) from
+    /// passing for one.
+    pub fn is_published_piece(
+        &self,
+        info_hash: &str,
+        piece_index: i32,
+        expected_size: u64,
+    ) -> bool {
+        let key = Self::piece_key(info_hash, piece_index);
+        let path = {
+            let Ok(cache) = self.cache.lock() else {
+                return false;
+            };
+            cache.piece_path(&key)
+        };
+        let Some(path) = path else {
+            return false;
+        };
+        matches!(std::fs::metadata(&path), Ok(m) if m.is_file() && m.len() == expected_size)
+    }
+
     /// Whether a piece is marked verified (a complete, hash-checked download).
     pub fn is_piece_verified(&self, info_hash: &str, piece_index: i32) -> bool {
         let key = Self::piece_key(info_hash, piece_index);
