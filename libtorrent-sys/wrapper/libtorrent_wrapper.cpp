@@ -292,6 +292,17 @@ extern "C" void lt_disk_io_clear_piece_failure(const char* info_hash_hex,
     if (it != g_failed_pieces.end()) it->second.erase(piece_index);
 }
 
+// Record a publication failure for one piece without running a disk write.
+// Only the read-path regression carriers call it: the state the read path must
+// handle — "failure recorded, no read has answered it yet" — is otherwise
+// reachable only by racing a live publish failure against a read's poll.
+extern "C" void lt_disk_io_mark_piece_failure(const char* info_hash_hex,
+    int piece_index)
+{
+    if (!info_hash_hex) return;
+    mark_piece_failed(info_hash_hex, piece_index);
+}
+
 struct lt_error {
     std::string message;
     int code;
@@ -768,6 +779,31 @@ int lt_torrent_handle_is_valid(lt_torrent_handle_t handle) {
     auto h = static_cast<lt::torrent_handle*>(handle);
     return h->is_valid() ? 1 : 0;
     LT_FFI_END(nullptr, 0)
+}
+
+// Park the torrent in a hard pause (regression carriers): no graceful drain,
+// so peers drop and tracker announces stop at once, matching what a
+// disk-error pause leaves behind.
+extern "C" void lt_torrent_handle_pause_now(lt_torrent_handle_t handle) {
+    if (!handle) return;
+    auto h = static_cast<lt::torrent_handle*>(handle);
+    if (!h->is_valid()) return;
+    try {
+        h->pause();
+    } catch (const std::exception&) {
+    }
+}
+
+// Whether libtorrent holds the torrent in its paused state.  A piece write
+// error pauses the torrent (`torrent::handle_disk_error`), and that pause can
+// land after the error itself was cleared: the flag is then the only trace
+// left, and a paused `torrent_handle` never announces or reconnects to a peer.
+extern "C" int lt_torrent_handle_is_paused(lt_torrent_handle_t handle) {
+    if (!handle) return -1;
+    LT_FFI_BEGIN
+    auto h = static_cast<lt::torrent_handle*>(handle);
+    return (h->flags() & lt::torrent_flags::paused) ? 1 : 0;
+    LT_FFI_END(nullptr, -1)
 }
 
 int lt_torrent_handle_status(lt_torrent_handle_t handle, int* state, float* progress, uint64_t* total_done, uint64_t* total,

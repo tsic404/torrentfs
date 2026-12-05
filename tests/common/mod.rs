@@ -64,6 +64,15 @@ pub struct MiniTracker {
     peers: Arc<Mutex<HashMap<[u8; 20], Vec<PeerInfo>>>>,
     announce_count: Arc<Mutex<u64>>,
     running: Arc<Mutex<bool>>,
+    /// Announce interval handed to seeding peers (`left == 0`).  A carrier that
+    /// must keep the swarm's reconnects one-directional raises it so the
+    /// seeder stops re-announcing — and therefore never learns the downloader
+    /// back — while the downloader's own schedule stays short.
+    seeder_interval: Arc<Mutex<u64>>,
+    /// When set, a seeding peer's announce gets an empty peer list, so the
+    /// seeder never learns the downloader's address and cannot reconnect
+    /// inbound.  The downloader still discovers the seeder and connects out.
+    hide_leechers_from_seeders: Arc<Mutex<bool>>,
 }
 
 impl MiniTracker {
@@ -79,10 +88,14 @@ impl MiniTracker {
             Arc::new(Mutex::new(HashMap::new()));
         let announce_count = Arc::new(Mutex::new(0u64));
         let running = Arc::new(Mutex::new(true));
+        let seeder_interval = Arc::new(Mutex::new(5u64));
+        let hide_leechers_from_seeders = Arc::new(Mutex::new(false));
 
         let peers_clone = Arc::clone(&peers);
         let announce_count_clone = Arc::clone(&announce_count);
         let running_clone = Arc::clone(&running);
+        let seeder_interval_clone = Arc::clone(&seeder_interval);
+        let hide_leechers_clone = Arc::clone(&hide_leechers_from_seeders);
 
         thread::spawn(move || {
             listener
@@ -98,8 +111,10 @@ impl MiniTracker {
                     Ok((stream, _)) => {
                         let p = Arc::clone(&peers_clone);
                         let ac = Arc::clone(&announce_count_clone);
+                        let si = Arc::clone(&seeder_interval_clone);
+                        let hl = Arc::clone(&hide_leechers_clone);
                         thread::spawn(move || {
-                            handle_announce(stream, p, ac);
+                            handle_announce(stream, p, ac, si, hl);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -119,7 +134,24 @@ impl MiniTracker {
             peers,
             announce_count,
             running,
+            seeder_interval,
+            hide_leechers_from_seeders,
         }
+    }
+
+    /// Announce interval handed to seeding peers (`left == 0`).  Raising it
+    /// keeps the seeder from re-announcing, so it never learns the downloader
+    /// and cannot reconnect inbound; the downloader's own catalog stays at the
+    /// short interval.
+    pub fn set_seeder_announce_interval(&self, secs: u64) {
+        *self.seeder_interval.lock().unwrap() = secs;
+    }
+
+    /// Stop handing the downloader's address to seeding peers.  The seeder
+    /// then cannot reconnect inbound; the downloader still discovers it and
+    /// connects out, so a carrier can pin down which side reconnects.
+    pub fn hide_leechers_from_seeders(&self) {
+        *self.hide_leechers_from_seeders.lock().unwrap() = true;
     }
 
     /// The announce URL clients should use (e.g. `http://127.0.0.1:XXXXX/announce`).
@@ -158,6 +190,8 @@ fn handle_announce(
     mut stream: TcpStream,
     peers: Arc<Mutex<HashMap<[u8; 20], Vec<PeerInfo>>>>,
     announce_count: Arc<Mutex<u64>>,
+    seeder_interval: Arc<Mutex<u64>>,
+    hide_leechers_from_seeders: Arc<Mutex<bool>>,
 ) {
     let mut buf = [0u8; 4096];
     let n = match stream.read(&mut buf) {
@@ -262,7 +296,11 @@ fn handle_announce(
     // IMPORTANT: exclude the announcing peer from the response.
     // Use (ip, port, left) identity — same IP:port but different `left`
     // means a different client.
-    let compact_peers: Vec<u8> = {
+    let compact_peers: Vec<u8> = if left == 0 && *hide_leechers_from_seeders.lock().unwrap() {
+        // A seeder must not learn the downloader's address: the carrier keeps
+        // the reconnect one-directional.
+        Vec::new()
+    } else {
         let map = peers.lock().unwrap();
         let list = map.get(&info_hash).map(|v| v.clone()).unwrap_or_default();
         list.iter()
@@ -276,7 +314,12 @@ fn handle_announce(
     // causing the TestHarness re-announce wait to always time out and the
     // downloader to start with a stale peer list when the seeder announced
     // during CheckingResumeData before it was ready to serve pieces.
-    let response_body = bencode_tracker_response(5, &compact_peers);
+    let interval = if left == 0 {
+        *seeder_interval.lock().unwrap()
+    } else {
+        5
+    };
+    let response_body = bencode_tracker_response(interval as i64, &compact_peers);
 
     eprintln!(
         "MiniTracker: announce from {}:{}, left={}, total_peers={}, returning {} peers ({} compact bytes)",

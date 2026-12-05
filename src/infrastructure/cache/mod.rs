@@ -1363,8 +1363,15 @@ impl CacheManager {
     /// where libtorrent's custom storage has written a piece to disk but the
     /// cache_metadata.txt has not been updated yet (e.g. during active download,
     /// or after a crash that left cache_metadata.txt empty).
+    ///
+    /// Only a regular file is piece data.  A directory left where a publish
+    /// was blocked is a failed publish (C-5.5.3), not partial piece bytes:
+    /// treating it as one would register an incomplete piece and drop a
+    /// `.incomplete` marker for a write that never happened.
     pub fn has_piece_on_disk(&self, piece_key: &str) -> bool {
-        self.piece_path(piece_key).is_some_and(|path| path.exists())
+        self.piece_path(piece_key)
+            .and_then(|path| fs::metadata(path).ok())
+            .is_some_and(|metadata| metadata.is_file())
     }
 
     /// Check if a piece file exists on disk with a real length reaching

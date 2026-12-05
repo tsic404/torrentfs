@@ -107,6 +107,22 @@ impl DownloadService {
         self.engine.get_trackers(info_hash)
     }
 
+    /// Park the torrent's handle in libtorrent's paused state.  Regression
+    /// carriers use it to stage the state a late disk-error pause leaves
+    /// behind; no product path pauses a torrent.
+    #[doc(hidden)]
+    pub fn pause_torrent_for_test(&self, info_hash: &str) -> TorrentResult<()> {
+        self.engine.pause_torrent_for_test(info_hash)
+    }
+
+    /// Clear the torrent's paused state without replacing the handle.
+    /// Regression carriers use it to reach what a resumed disk-error pause
+    /// leaves behind; no product path pauses a torrent.
+    #[doc(hidden)]
+    pub fn resume_torrent_for_test(&self, info_hash: &str) -> TorrentResult<()> {
+        self.engine.resume_torrent_for_test(info_hash)
+    }
+
     /// Read a range of bytes from a specific file within a torrent.
     pub fn read_file_range(
         &self,

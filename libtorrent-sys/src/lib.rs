@@ -79,6 +79,24 @@ pub mod fault {
         unsafe { lt_disk_io_clear_piece_failure(hash.as_ptr(), piece_index) };
     }
 
+    extern "C" {
+        fn lt_disk_io_mark_piece_failure(info_hash_hex: *const c_char, piece: c_int);
+    }
+
+    /// Record a publication failure for one piece without running a disk
+    /// write.  Read-path regression carriers use it to stage the state a read
+    /// must handle — failure recorded, no read has answered it yet — which a
+    /// test cannot otherwise pin down: it exists only between a live publish
+    /// failure and the next read's poll.
+    ///
+    /// # Panics
+    /// If `info_hash_hex` contains an interior NUL.
+    pub fn mark_piece_publish_failed(info_hash_hex: &str, piece_index: i32) {
+        let hash = std::ffi::CString::new(info_hash_hex).expect("info hash without NUL");
+        // SAFETY: `hash` outlives the call and the C side copies the key.
+        unsafe { lt_disk_io_mark_piece_failure(hash.as_ptr(), piece_index) };
+    }
+
     /// Make the next disk operation of `kind` on this torrent fail.
     ///
     /// # Panics
