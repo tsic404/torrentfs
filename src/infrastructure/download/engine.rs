@@ -81,6 +81,12 @@ pub enum Command {
         info_hash: String,
         reply: SyncSender<TorrentResult<Vec<crate::TrackerEntry>>>,
     },
+    /// Park a torrent's handle in libtorrent's paused state (regression
+    /// carriers only).
+    PauseTorrentForTest { info_hash: String },
+    /// Clear a torrent handle's paused state without rebuilding it
+    /// (regression carriers only).
+    ResumeTorrentForTest { info_hash: String },
     /// Stop the engine thread.
     Shutdown,
 }
@@ -207,6 +213,12 @@ struct EngineState {
     /// Per-info_hash verdict of the last probe that found the swarm empty,
     /// inherited by the reads that follow it (see [`SourcelessSwarm`]).
     sourceless: HashMap<String, SourcelessSwarm>,
+    /// Per-info_hash instant a read answered a publication failure.  The
+    /// failure paused the torrent and its pause armed every peer's reconnect
+    /// timer; the handle may look healthy again (resumed, no error) while the
+    /// torrent cannot reach the seeder for a minute.  The next read must start
+    /// from a fresh handle instead of probing a swarm it cannot reach.
+    publish_failure_epoch: HashMap<String, Instant>,
     /// Per-info_hash instant the swarm last became empty (no peers, no seeds).
     /// Kept across ticks so the published age measures one continuous empty
     /// window instead of the time since the last snapshot.
@@ -385,6 +397,7 @@ impl DownloadEngine {
                     pending_reads: Vec::new(),
                     cold_flights: HashMap::new(),
                     sourceless: HashMap::new(),
+                    publish_failure_epoch: HashMap::new(),
                     empty_swarm_since: HashMap::new(),
                     reader_demand: thread_reader_demand,
                     seen_reader_demand: 0,
@@ -633,6 +646,27 @@ impl DownloadEngine {
             reply: tx,
         })?;
         rx.recv().map_err(|_| Self::disconnected())?
+    }
+
+    /// Park the torrent's handle in libtorrent's paused state.  Regression
+    /// carriers use it to stage the state a late disk-error pause leaves
+    /// behind: paused, with no error and no failure record to drive a resume.
+    /// No product path pauses a torrent.
+    #[doc(hidden)]
+    pub fn pause_torrent_for_test(&self, info_hash: &str) -> TorrentResult<()> {
+        self.send(Command::PauseTorrentForTest {
+            info_hash: info_hash.to_string(),
+        })
+    }
+
+    /// Clear the torrent's paused state without replacing the handle.
+    /// Regression carriers use it to reach what a resumed disk-error pause
+    /// leaves behind: running again, peer reconnect timers still armed.
+    #[doc(hidden)]
+    pub fn resume_torrent_for_test(&self, info_hash: &str) -> TorrentResult<()> {
+        self.send(Command::ResumeTorrentForTest {
+            info_hash: info_hash.to_string(),
+        })
     }
 
     /// Read a file range, driving the piece download if needed.
@@ -1866,6 +1900,17 @@ impl EngineState {
                 };
                 let _ = reply.send(result);
             }
+            Command::PauseTorrentForTest { info_hash } => {
+                if let Some(handle) = self.handles.get(&info_hash) {
+                    handle.pause_for_test();
+                }
+            }
+            Command::ResumeTorrentForTest { info_hash } => {
+                if let Some(handle) = self.handles.get(&info_hash) {
+                    handle.clear_error();
+                    handle.resume();
+                }
+            }
             Command::Shutdown => return true,
         }
         false
@@ -1962,6 +2007,7 @@ impl EngineState {
         self.private_torrents.remove(info_hash);
         self.cold_flights.remove(info_hash);
         self.sourceless.remove(info_hash);
+        self.publish_failure_epoch.remove(info_hash);
         self.publish_failure_reannounced.remove(info_hash);
         Ok(())
     }
@@ -2169,6 +2215,11 @@ impl EngineState {
             self.publish_failure_reannounced.remove(info_hash);
             return;
         }
+        // The pause that delivered this failure dropped every peer, so an
+        // empty-swarm snapshot taken around it is the pause talking, not an
+        // absent swarm.  A retry read must probe again instead of inheriting
+        // evidence the failure itself created (C-5.5.5, ADR-017).
+        self.forget_sourceless_evidence(info_hash);
         let handle = match self.handles.get(info_hash) {
             Some(handle) => handle,
             None => return,
@@ -2189,6 +2240,39 @@ impl EngineState {
         }
     }
 
+    /// Drop this info_hash's peer-discovery evidence: the "swarm is empty"
+    /// verdict and the cold flight built on it.  A publication failure pauses
+    /// the torrent and drops the swarm, so a read that arrives while the
+    /// failure is still recorded would otherwise fail on a verdict that the
+    /// failure produced instead of running its own discovery.
+    fn forget_sourceless_evidence(&mut self, info_hash: &str) {
+        self.sourceless.remove(info_hash);
+        self.cold_flights.remove(info_hash);
+    }
+
+    /// Replace the torrent handle after a publication failure.  The disk error
+    /// paused the torrent, and that pause arms every known peer's reconnect
+    /// timer — `(failcount + 1) * min_reconnect_time`, a minute per failed
+    /// attempt by default.  Neither `resume()` nor a re-announce brings the
+    /// swarm back inside a read window after that, so the same mount never
+    /// reaches its seeder again.  A fresh handle starts with an empty peer
+    /// list, announces at once and reconnects; its custom storage re-discovers
+    /// the published pieces on disk (C-5.5.5).
+    fn rebuild_handle_after_publish_failure(
+        &mut self,
+        info_hash: &str,
+        info: &TorrentInfo,
+    ) -> TorrentResult<()> {
+        tracing::info!(
+            "read_file_range {}: rebuilding the torrent handle to reconnect \
+             a swarm the publish failure's pause detached",
+            info_hash
+        );
+        self.remove_handle(info_hash)?;
+        self.ensure_handle(info)?;
+        Ok(())
+    }
+
     /// Validate a read and collect everything the wait machine needs.  Errors
     /// here mean the read never touched the swarm, so the caller is answered
     /// immediately.  `Ok(None)` is an empty read, also served without touching
@@ -2202,6 +2286,20 @@ impl EngineState {
     ) -> TorrentResult<Option<PreparedRead>> {
         self.ensure_handle(&info)?;
         let info_hash = hex::encode(info.info_hash()?);
+        // A read that needs this torrent is the demand that must recover a
+        // handle an earlier disk error left behind: paused, or resumed but
+        // with every peer's reconnect timer armed.  Either way the old handle
+        // cannot reach the swarm again inside a read window, so the read
+        // starts from a fresh one.
+        if self
+            .handles
+            .get(&info_hash)
+            .is_some_and(|handle| handle.is_paused())
+            || self.publish_failure_epoch.contains_key(&info_hash)
+        {
+            self.rebuild_handle_after_publish_failure(&info_hash, &info)?;
+            self.publish_failure_epoch.remove(&info_hash);
+        }
 
         // ── Collect handle metadata (scoped borrow) ────────────────────
         let (piece_length, num_pieces, total_size, file_start_offset, file_size, status) = {
@@ -2673,6 +2771,26 @@ impl EngineState {
         if !self.handles.contains_key(&read.info_hash) {
             return Some(Err(Self::missing()));
         }
+        // A pause (or an answered publish failure, whose pause armed the peer
+        // reconnect timers) can leave the handle unable to reach the swarm
+        // again: rebuild it and let the wait machine run on the fresh one.
+        if self
+            .handles
+            .get(&read.info_hash)
+            .is_some_and(|handle| handle.is_paused())
+            || self.publish_failure_epoch.contains_key(&read.info_hash)
+        {
+            match self.rebuild_handle_after_publish_failure(&read.info_hash, &read.info) {
+                Ok(()) => {
+                    self.publish_failure_epoch.remove(&read.info_hash);
+                    read.reader_id = None;
+                    read.phase = ReadPhase::WaitState;
+                    read.phase_start = Instant::now();
+                }
+                Err(e) => return Some(Err(e)),
+            }
+            return None;
+        }
 
         // A known-failed piece outranks every wait. Its data is unavailable
         // until a later publish succeeds (C-5.5.4, C-5.5.7), so the read must
@@ -2709,10 +2827,20 @@ impl EngineState {
             let _ = handle.force_reannounce();
         }
         libtorrent_sys::fault::clear_piece_publish_failed(&read.info_hash, piece_idx);
+        // Answering the failure ends this epoch: the empty-swarm evidence its
+        // pause produced is void, so the next read probes again instead of
+        // failing on a verdict that describes the pause (C-5.5.5).
+        self.forget_sourceless_evidence(&read.info_hash);
+        self.publish_failure_reannounced.remove(&read.info_hash);
+        // The pause armed every peer's reconnect timer, so this handle cannot
+        // reach the seeder again inside a read window even after a resume.
+        // Record the epoch: the next read starts from a fresh handle instead
+        // (C-5.5.5).
+        self.publish_failure_epoch
+            .insert(read.info_hash.clone(), Instant::now());
         // The recovery stopped wanting this piece; the retry that follows the
         // piece error has to be able to request it again (C-5.5.5).
         self.scheduler.piece_retry(&read.info_hash, piece_idx);
-        self.publish_failure_reannounced.remove(&read.info_hash);
         Err(TorrentError::PieceNotReady(format!(
             "piece {} failed to publish; unavailable until a later publish succeeds",
             piece_idx
@@ -2907,14 +3035,22 @@ impl EngineState {
                 // the swarm still empty they inherit it instead of each
                 // re-opening a cold flight and re-spending this window (see
                 // [`SourcelessSwarm`]).
-                self.sourceless.insert(
-                    read.info_hash.clone(),
-                    SourcelessSwarm::new(
-                        now,
-                        Duration::from_secs(self.peer_discovery_window_secs()),
-                        read.peer_wait_elapsed,
-                    ),
-                );
+                if libtorrent_sys::fault::failed_pieces(&read.info_hash).is_empty() {
+                    self.sourceless.insert(
+                        read.info_hash.clone(),
+                        SourcelessSwarm::new(
+                            now,
+                            Duration::from_secs(self.peer_discovery_window_secs()),
+                            read.peer_wait_elapsed,
+                        ),
+                    );
+                } else {
+                    // A recorded publication failure paused the torrent and
+                    // dropped every peer; this empty snapshot is not evidence
+                    // about the swarm, so the retry read keeps probing
+                    // (C-5.5.5, ADR-017).
+                    self.sourceless.remove(&read.info_hash);
+                }
             } else {
                 // A peer or seed arrived inside the window, so no verdict.
                 self.sourceless.remove(&read.info_hash);

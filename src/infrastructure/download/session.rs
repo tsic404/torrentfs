@@ -312,6 +312,29 @@ impl TorrentHandle {
         unsafe { lt_torrent_handle_resume(self.inner) };
     }
 
+    /// Whether libtorrent holds the torrent in its paused state.  A piece
+    /// write error pauses it; the flag is the only trace of that pause once
+    /// the error itself has been cleared.
+    pub fn is_paused(&self) -> bool {
+        extern "C" {
+            fn lt_torrent_handle_is_paused(handle: libtorrent_sys::lt_torrent_handle_t) -> i32;
+        }
+        // SAFETY: the handle is owned by this wrapper and still valid here.
+        unsafe { lt_torrent_handle_is_paused(self.inner) > 0 }
+    }
+
+    /// Park the handle in libtorrent's paused state.  Regression carriers use
+    /// it to stage what a disk-error pause can leave behind: paused with no
+    /// error and no publication-failure record to drive a resume.
+    #[doc(hidden)]
+    pub fn pause_for_test(&self) {
+        extern "C" {
+            fn lt_torrent_handle_pause_now(handle: libtorrent_sys::lt_torrent_handle_t);
+        }
+        // SAFETY: the handle is owned by this wrapper and still valid here.
+        unsafe { lt_torrent_handle_pause_now(self.inner) };
+    }
+
     pub fn status(&self) -> TorrentResult<TorrentStatus> {
         let mut state: i32 = 0;
         let mut progress: f32 = 0.0;

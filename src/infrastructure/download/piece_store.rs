@@ -246,8 +246,12 @@ impl PieceStore {
     /// download) in the cache metadata, at its *actual* on-disk size, without
     /// marking it verified.  Used after a read's piece-wait times out so the
     /// partially-downloaded bytes still show up in `.stats` instead of
-    /// vanishing.  Returns `Ok(false)` when the piece has no on-disk bytes to
-    /// register.
+    /// vanishing.  Returns `Ok(false)` when the path holds no piece bytes.
+    ///
+    /// A directory left where the final publish was blocked is a failed
+    /// publish, not a partial piece (C-5.5.3): registering it would invent
+    /// cache content and leave an `.incomplete` marker the failed write never
+    /// created.
     pub fn register_incomplete_piece(
         &self,
         info_hash: &str,
@@ -262,8 +266,8 @@ impl PieceStore {
             return Ok(false);
         };
         let size = match std::fs::metadata(&path) {
-            Ok(m) => m.len(),
-            Err(_) => 0,
+            Ok(metadata) if metadata.is_file() => metadata.len(),
+            _ => return Ok(false),
         };
         if size == 0 {
             return Ok(false);
