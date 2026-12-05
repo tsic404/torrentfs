@@ -1659,6 +1659,10 @@ struct PendingRead {
     /// Last time this read resumed the torrent while it sat in a settling
     /// state; see [`EngineState::kick_paused_settling`].
     settle_kick_at: Instant,
+    /// This read already rechecked the published piece that replaced a stale
+    /// publication-failure record.  A record that survives the recheck (a
+    /// broken publish path) must not restart the check on every poll.
+    stale_publish_recheck_done: bool,
 }
 
 impl PendingRead {
@@ -1692,6 +1696,7 @@ impl PendingRead {
             saw_checking: false,
             reader_id: None,
             settle_kick_at: now,
+            stale_publish_recheck_done: false,
             waiting_since: now,
         }
     }
@@ -2801,7 +2806,19 @@ impl EngineState {
         if let Some(piece_idx) = (read.start_piece..=read.end_piece)
             .find(|&piece| libtorrent_sys::fault::piece_publish_failed(&read.info_hash, piece))
         {
-            return Some(self.answer_failed_piece(read, piece_idx));
+            // A later publish of that piece leaves a complete file at the
+            // final path; the record and the incomplete registration are then
+            // stale evidence, not a failure this read has to answer.  Recheck
+            // so libtorrent verifies the published bytes instead of
+            // downloading them again.
+            if self.clear_stale_publish_failure(read, piece_idx) {
+                if !read.stale_publish_recheck_done && self.start_recheck(read) {
+                    read.stale_publish_recheck_done = true;
+                    return None;
+                }
+            } else {
+                return Some(self.answer_failed_piece(read, piece_idx));
+            }
         }
         match read.phase {
             ReadPhase::WaitState => self.poll_wait_state(read),
@@ -2845,6 +2862,33 @@ impl EngineState {
             "piece {} failed to publish; unavailable until a later publish succeeds",
             piece_idx
         )))
+    }
+
+    /// Forget a recorded publication failure whose piece has since been
+    /// published, and return whether the record was stale.
+    ///
+    /// A later write that completes publishes the piece with one rename, so
+    /// the final path then holds a regular file of exactly the piece's
+    /// expected size.  The failure record and the cache's incomplete
+    /// registration describe a state the piece has left; a read that trusted
+    /// them would answer `EIO` on every retry even though the data is on disk
+    /// (C-5.5.4, C-5.5.5).  The record stays unverified, so the read still
+    /// verifies the bytes before serving them.
+    fn clear_stale_publish_failure(&mut self, read: &PendingRead, piece_idx: i32) -> bool {
+        let Some(expected) = read.info.piece_size(piece_idx) else {
+            return false;
+        };
+        if !self
+            .store
+            .is_published_piece(&read.info_hash, piece_idx, expected)
+        {
+            return false;
+        }
+        libtorrent_sys::fault::clear_piece_publish_failed(&read.info_hash, piece_idx);
+        // The failure took the piece out of the wanted set; the read needs it
+        // requested again now that it can be served.
+        self.scheduler.piece_retry(&read.info_hash, piece_idx);
+        true
     }
 
     /// Poll a read waiting for the torrent to leave a checking/allocating
@@ -3198,7 +3242,14 @@ impl EngineState {
             // would map a known-failed piece to the discovery timeout; return
             // the piece error immediately so the FUSE layer answers `EIO`.
             if libtorrent_sys::fault::piece_publish_failed(&read.info_hash, piece_idx) {
-                return Some(self.answer_failed_piece(read, piece_idx));
+                if self.clear_stale_publish_failure(read, piece_idx) {
+                    if !read.stale_publish_recheck_done && self.start_recheck(read) {
+                        read.stale_publish_recheck_done = true;
+                        return None;
+                    }
+                } else {
+                    return Some(self.answer_failed_piece(read, piece_idx));
+                }
             }
             if stale {
                 // The bit is set but the file is gone.  A recheck clears the

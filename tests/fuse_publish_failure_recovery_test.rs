@@ -507,3 +507,202 @@ fn fuse_read_after_a_real_publish_failure__retries_and_publishes_on_the_same_mou
 
     download.shutdown();
 }
+
+/// A later publish of a previously failed piece leaves a complete file at the
+/// final path, but the failure record and the `.incomplete` marker can outlive
+/// it (the record was re-marked, or the publish happened outside the read that
+/// registered the piece).  A read that trusts them would answer `EIO` forever
+/// on a mount whose data is already on disk, so it must treat the published
+/// file as the evidence that the failure is over.
+#[allow(non_snake_case)]
+#[test]
+fn fuse_read_of_a_piece_published_with_a_stale_failure_record__clears_it_and_serves() {
+    let _guard = acquire_session_lock();
+    let tracker = MiniTracker::start();
+    let (torrent_data, content) =
+        build_multipiece_torrent_pieces(&tracker.announce_url(), TORRENT_NAME, PIECE_COUNT);
+    let info = TorrentInfo::from_bytes(torrent_data.clone()).expect("parse torrent");
+    let info_hash = info.info_hash().expect("info hash");
+    let info_hash_hex = hex::encode(info_hash);
+    let piece_len = info.piece_length() as u64;
+    let last_piece = PIECE_COUNT as i32 - 1;
+    let last_offset = (last_piece as u64) * piece_len;
+    let config = quiet_config();
+
+    let cache = tempfile::TempDir::new().expect("cache root");
+    let mut svc = FsService::new_with_db_and_cache(
+        Database::open_in_memory().expect("in-memory db"),
+        cache.path().to_path_buf(),
+        &config,
+    );
+    let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
+    svc.write(created.attr.ino, 0, &torrent_data)
+        .expect("write torrent bytes");
+    svc.flush(created.attr.ino).expect("flush torrent");
+    svc.release(created.fh).expect("release torrent");
+    wait_persisted(&svc);
+    let file_ino = wait_for_data_file(&mut svc, TORRENT_NAME);
+    let download = svc
+        .download_service
+        .clone()
+        .expect("the service must own a download engine");
+
+    let seed_dir = tempfile::TempDir::new().expect("seed dir");
+    std::fs::write(seed_dir.path().join(TORRENT_NAME), &content).expect("seed file");
+    let mut seeder = Session::new(&config).expect("seeder session");
+    let seed_handle = seeder
+        .add_torrent(&info, seed_dir.path())
+        .expect("add torrent to seeder");
+    assert!(
+        wait_until(Duration::from_secs(30), || seed_handle
+            .have_piece(last_piece)),
+        "the seeder never verified the fixture"
+    );
+    seed_handle.force_reannounce();
+    assert!(
+        wait_until(Duration::from_secs(30), || download
+            .try_query_torrent_status(&info_hash_hex)
+            .is_some_and(|s| s.num_peers > 0 || s.num_seeds > 0)),
+        "the daemon never connected to the seeder"
+    );
+
+    // Drive a real publish failure for the last piece.
+    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
+    let published = piece_dir.join(format!("{info_hash_hex}:piece:{last_piece}"));
+    std::fs::create_dir_all(&published).expect("block the final piece path");
+    let whole = content.len() as u32;
+    let error = fuse_read(&mut svc, file_ino, 0, whole)
+        .expect_err("the blocked publish must answer the piece error");
+    assert_eq!(errno(error), libc::EIO);
+    std::fs::remove_dir(&published).expect("unblock the final piece path");
+
+    // The piece is now published outside the read that would have registered
+    // it, and the failure record is still set: the state a read has to
+    // recognise as over.
+    let marker = published.with_extension("incomplete");
+    std::fs::write(
+        &published,
+        &content[last_offset as usize..(last_offset + piece_len) as usize],
+    )
+    .expect("write the published piece");
+    std::fs::write(&marker, b"").expect("write the incomplete marker");
+    // The read that timed out on the piece would have registered it through
+    // the engine's own incomplete-registration entry; do the same.
+    let cache_manager = svc.get_cache_manager().expect("cache manager");
+    torrentfs::PieceStore::new(cache_manager.clone()).register_incomplete_pieces_in_range(
+        &info_hash_hex,
+        last_piece,
+        last_piece,
+    );
+    libtorrent_sys::fault::mark_piece_publish_failed(&info_hash_hex, last_piece);
+    let piece_key = format!("{info_hash_hex}:piece:{last_piece}");
+    assert!(
+        cache_manager
+            .lock()
+            .expect("cache lock")
+            .is_piece_incomplete(&piece_key),
+        "the staged incomplete registration did not take"
+    );
+
+    let bytes = fuse_read(&mut svc, file_ino, last_offset, piece_len as u32)
+        .expect("a published piece must be served despite the stale failure record");
+    assert_eq!(bytes, &content[last_offset as usize..]);
+    assert!(
+        !marker.exists(),
+        "the stale .incomplete marker must be cleared once the piece is served"
+    );
+    assert!(
+        libtorrent_sys::fault::failed_pieces(&info_hash_hex).is_empty(),
+        "the stale failure record must be cleared once the piece is published"
+    );
+    assert!(
+        !cache_manager
+            .lock()
+            .expect("cache lock")
+            .is_piece_incomplete(&piece_key),
+        "the stale incomplete registration must be cleared once the piece is published"
+    );
+
+    download.shutdown();
+}
+
+/// The order the field run hit: the first read window closes before the seeder
+/// appears, the blocked publish fails afterwards, the block is removed and the
+/// piece is published — and a later read on the same mount must serve it.
+#[allow(non_snake_case)]
+#[test]
+fn fuse_read_after_a_late_seeder_and_a_blocked_publish__serves_on_the_same_mount() {
+    let _guard = acquire_session_lock();
+    let tracker = MiniTracker::start();
+    let (torrent_data, content) =
+        build_multipiece_torrent_pieces(&tracker.announce_url(), TORRENT_NAME, PIECE_COUNT);
+    let info = TorrentInfo::from_bytes(torrent_data.clone()).expect("parse torrent");
+    let info_hash = info.info_hash().expect("info hash");
+    let info_hash_hex = hex::encode(info_hash);
+    let last_piece = PIECE_COUNT as i32 - 1;
+    let config = quiet_config();
+
+    let cache = tempfile::TempDir::new().expect("cache root");
+    let mut svc = FsService::new_with_db_and_cache(
+        Database::open_in_memory().expect("in-memory db"),
+        cache.path().to_path_buf(),
+        &config,
+    );
+    let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
+    svc.write(created.attr.ino, 0, &torrent_data)
+        .expect("write torrent bytes");
+    svc.flush(created.attr.ino).expect("flush torrent");
+    svc.release(created.fh).expect("release torrent");
+    wait_persisted(&svc);
+    let file_ino = wait_for_data_file(&mut svc, TORRENT_NAME);
+    let download = svc
+        .download_service
+        .clone()
+        .expect("the service must own a download engine");
+
+    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
+    let published = piece_dir.join(format!("{info_hash_hex}:piece:{last_piece}"));
+    std::fs::create_dir_all(&published).expect("block the final piece path");
+    let whole = content.len() as u32;
+
+    // First window: no seeder yet.
+    let error = fuse_read(&mut svc, file_ino, 0, whole)
+        .expect_err("a read with no seeder must answer the no-data error");
+    assert_eq!(errno(error), libc::ENODATA);
+
+    // The seeder arrives after that window; the blocked publish now fails.
+    let seed_dir = tempfile::TempDir::new().expect("seed dir");
+    std::fs::write(seed_dir.path().join(TORRENT_NAME), &content).expect("seed file");
+    let mut seeder = Session::new(&config).expect("seeder session");
+    let seed_handle = seeder
+        .add_torrent(&info, seed_dir.path())
+        .expect("add torrent to seeder");
+    assert!(
+        wait_until(Duration::from_secs(30), || seed_handle
+            .have_piece(last_piece)),
+        "the seeder never verified the fixture"
+    );
+    seed_handle.force_reannounce();
+    // No read is parked any more, so the daemon only connects when the next
+    // read asks for a piece; the tracker has to list the seeder first.
+    assert!(
+        wait_until(Duration::from_secs(30), || tracker.peer_count(&info_hash)
+            >= 2),
+        "the late seeder never registered with the tracker"
+    );
+    let error = fuse_read(&mut svc, file_ino, 0, whole)
+        .expect_err("the blocked publish must answer the piece error");
+    assert_eq!(errno(error), libc::EIO);
+
+    // The block is removed; a later read on the same mount must publish the
+    // piece and serve it.
+    std::fs::remove_dir(&published).expect("unblock the final piece path");
+    let bytes = fuse_read(&mut svc, file_ino, 0, whole)
+        .expect("a read after the block is removed must serve the whole file");
+    assert_eq!(bytes, content);
+    assert!(published.is_file(), "the piece was not published");
+    let marker = published.with_extension("incomplete");
+    assert!(!marker.exists(), "the publish left an .incomplete marker");
+
+    download.shutdown();
+}
