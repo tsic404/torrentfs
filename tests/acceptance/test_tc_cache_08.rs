@@ -89,6 +89,40 @@ fn has_staging_file(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Attempts spent reclaiming the cache root while a retry keeps re-creating
+/// it.
+const BLOCK_CACHE_ROOT_ATTEMPTS: u32 = 64;
+
+/// Put a regular file in place of the cache root directory.
+///
+/// The downloader session stays alive with its storage rooted here, so a retry
+/// can re-create a directory between `remove_dir_all`'s walk and its final
+/// `rmdir`, which fails with `DirectoryNotEmpty` and aborts before any
+/// assertion. Renaming the tree aside is one atomic step even while a writer
+/// holds entries below it; claiming the vacated name with a file then makes
+/// every later open or rename below it fail with `ENOTDIR`. A retry that
+/// re-created the directory in that window is renamed aside again.
+fn block_cache_root(cache_dir: &Path) {
+    let parent = cache_dir.parent().expect("cache dir has a parent");
+    for attempt in 0..BLOCK_CACHE_ROOT_ATTEMPTS {
+        let drained = parent.join(format!("pieces-drained-{attempt}"));
+        match std::fs::rename(cache_dir, &drained) {
+            // The name is free either way: the tree moved, or it was gone.
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("move cache dir aside: {error}"),
+        }
+        match std::fs::write(cache_dir, b"not a directory") {
+            Ok(()) => return,
+            // A retry re-created the directory after the rename; move that one
+            // aside too and claim the name again.
+            Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {}
+            Err(error) => panic!("block cache root: {error}"),
+        }
+    }
+    panic!("the downloader re-created the cache dir after {BLOCK_CACHE_ROOT_ATTEMPTS} attempts");
+}
+
 /// `kind` is `libtorrent_sys::fault::{WRITE, FSYNC, RENAME}`. Only fsync and
 /// rename are publication failures; a write refusal never reaches the publish
 /// step, so only the delivery counter is expected to move for it.
@@ -142,8 +176,7 @@ fn run_fault(kind: std::os::raw::c_int, expect_publish_failure: bool) {
     // Make every retry fail too, so the observation below cannot race a
     // recovery: ftruncate/open of the staging path or the publish rename
     // cannot succeed under a regular file at the cache root.
-    std::fs::remove_dir_all(&cache_dir).expect("remove cache dir");
-    std::fs::write(&cache_dir, b"not a directory").expect("block cache root");
+    block_cache_root(&cache_dir);
     drop(lock);
 
     assert!(
