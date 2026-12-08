@@ -43,6 +43,14 @@ use IO::Select;
 use IO::Socket::INET;
 use Getopt::Long qw(GetOptions);
 use POSIX qw(ceil);
+#
+# A client may drop its TCP connection at any point — a torrentfs daemon that
+# pauses the torrent on a piece-write error closes every peer connection, and
+# the recovery carriers need the seeder to still be there when it reconnects.
+# Writing to such a socket must cost that one connection, not the fixture
+# process: default SIGPIPE would terminate the peer, leaving the tracker with
+# a dead address for the rest of the carrier (ADR-017 recovery, C-5.5.5).
+$SIG{PIPE} = 'IGNORE';
 
 my $mode = shift @ARGV // die "usage: lib_swarm.pl tracker|peer ...\n";
 
@@ -386,7 +394,17 @@ if ($mode eq 'peer') {
             my $c = $conns{$key} or next;
             next unless length $c->{out};
             my $written = syswrite($fh, $c->{out});
-            next unless defined $written;
+            if (!defined $written) {
+                # The peer closed the connection (or the socket failed).  With
+                # SIGPIPE ignored the write reports the error instead of
+                # killing us, but the dead socket must leave the select set:
+                # it stays writable, so leaving it in spins this loop and the
+                # fixture stops answering everyone else.
+                $select->remove($fh);
+                close $fh;
+                delete $conns{$key};
+                next;
+            }
             substr($c->{out}, 0, $written, '');
         }
     }
