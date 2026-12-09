@@ -1,6 +1,26 @@
 # torrentfs
 
-A FUSE-based virtual filesystem for BitTorrent management: mount `.torrent` files, browse their structure, and read file contents on-demand — pieces are fetched from the swarm only when read, then cached and re-seeded.
+A FUSE-based virtual filesystem for BitTorrent: copy a `.torrent` into the mounted tree, browse its files like any other directory, and read content on demand — pieces are fetched from the swarm only when read, then cached and re-seeded.
+
+torrentfs is a [FUSE](https://man7.org/linux/man-pages/man4/fuse.4.html) userspace filesystem: the `torrentfs` process serves a directory tree that the kernel mounts at a path of your choice, so ordinary tools (`ls`, `head`, `cat`) work against it without a special client. Each mount exposes two namespaces:
+
+- `metadata/` — writable. Drop `.torrent` files here, in subdirectories as you like.
+- `data/` — read-only projection of the imported torrent trees; content is fetched on first read.
+
+## Requirements
+
+- Linux with the kernel FUSE facility: `/dev/fuse` must exist. Load the module once per boot with `sudo modprobe fuse`.
+- The `fusermount3` helper (the `fuse3` package on Debian, Ubuntu, Fedora and Arch).
+- Mounting as a non-root user needs `user_allow_other` in `/etc/fuse.conf`: run `sudo ./ci/enable_fuse_allow_other.sh` once (idempotent), or add the line by hand. Without it a non-root mount fails with `EPERM`; a root mount needs no extra configuration.
+- A writable state directory: `$XDG_DATA_HOME/torrentfs` (default `~/.local/share/torrentfs`) holds the SQLite DB and the piece cache, and is created for you.
+- A seeder only for content the cache does not hold yet: browsing, `.stats` and reads fully served from the cache work without one; a read that must download a missing piece waits for a seeder and fails with `ENODATA` when none arrives inside the wait window.
+
+## Limitations
+
+- `data/` is read-only: every write returns `EROFS`. Torrents are managed through `metadata/`.
+- A read that needs a piece the cache does not hold returns `ENODATA` when no seeder supplies it within the wait budget (up to ~175 s at the default timeouts); a read the cache fully covers succeeds without a seeder, and a partially cached range can come back as a short read. The filesystem carries no reason; the cause goes to the daemon's log and stderr — see [Low-peer troubleshooting](#low-peer-troubleshooting).
+- One directory supports a single torrentfs mount.
+- No license is declared yet; see [License](#license).
 
 ## Features
 
@@ -32,17 +52,147 @@ docker pull ghcr.io/tsic404/torrentfs:main
 
 ## Quick Start
 
-### Local
+The sample is self-made, so it needs no public torrent or licensing check:
+`ci/run_self_seed_env.sh` writes a 1 MiB payload and a multi-file torrent
+(`movie`), starts a loopback-only HTTP tracker and one libtorrent seeder, and
+prints the paths and the tracker URL. It stays in the foreground, so the mount
+runs in a second terminal. Each run first creates a fresh demo directory, and
+both terminals use that same path: the sample, the mountpoint and the state
+live in separate subdirectories of it, so nothing pre-existing is touched.
 
-The examples run `./target/release/torrentfs` (after `cargo install --path .`, the bare `torrentfs` name is on your `PATH`). Run `sudo modprobe fuse` and `sudo ./ci/enable_fuse_allow_other.sh` once, then:
+### 1. Start the sample swarm (terminal 1)
 
 ```bash
-mkdir -p /mnt/torrentfs
-./target/release/torrentfs /mnt/torrentfs
-cp ubuntu-24.04.iso.torrent /mnt/torrentfs/metadata/
-ls /mnt/torrentfs/data/
-cat /mnt/torrentfs/data/<name>/README
+cd /path/to/torrentfs                       # the repository checkout
+DEMO=$(mktemp -d "$HOME/torrentfs-quickstart.XXXXXX") || exit 1
+export DEMO
+printf 'export DEMO=%q  # paste this line into terminal 2\n' "$DEMO"
+./ci/run_self_seed_env.sh --payload-mib 1 --tracker-bind 127.0.0.1 \
+  --output-dir "$DEMO/sample"
 ```
+
+`mktemp -d` creates a fresh, uniquely named directory on every run and fails
+instead of reusing an existing one, so pre-existing files and mounts are never
+touched; the printed `export DEMO=…` line gives terminal 2 the same path.
+
+`--tracker-bind 127.0.0.1` keeps the unauthenticated sample tracker on loopback
+and pins the torrent's announce URL to the same address; without it the script
+listens on the detected LAN address. The seeder still opens libtorrent's peer
+port on a non-loopback interface, serving only the generated synthetic
+payload. The first run also builds the seeder example (a few minutes); later
+runs reuse it. Leave this terminal running — it stops with Ctrl-C.
+
+### 2. Mount and read (terminal 2)
+
+The examples run `./target/release/torrentfs` (after `cargo install --path .`,
+the bare `torrentfs` name is on your `PATH`).
+
+```bash
+cd /path/to/torrentfs                       # the same repository checkout
+# paste the `export DEMO=…` line printed in terminal 1; do not retype the path
+[ -n "$DEMO" ] || { echo "DEMO is unset — paste the export line printed in terminal 1"; exit 1; }
+if [ -e "$DEMO/mnt" ] || [ -e "$DEMO/state" ]; then
+  echo "this demo already has mnt/ or state/ — stop; rerun step 1 for a fresh path"; exit 1
+fi
+mkdir "$DEMO/mnt" "$DEMO/state" || { echo "could not create the demo directories — stop"; exit 1; }
+./target/release/torrentfs "$DEMO/mnt" \
+  --db "$DEMO/state/metadata.db" --cache "$DEMO/state/cache" \
+  >"$DEMO/daemon.log" 2>&1 &
+daemon_pid=$!
+mounted() { findmnt -rno TARGET "$DEMO/mnt" >/dev/null; }
+stop_daemon() {                             # bounded stop; 0 only when nothing is left
+  kill "$daemon_pid" 2>/dev/null
+  for _ in $(seq 1 100); do                 # 10 s to honour TERM
+    kill -0 "$daemon_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$daemon_pid" 2>/dev/null; then
+    echo "torrentfs ignored TERM — sending KILL"
+    kill -KILL "$daemon_pid" 2>/dev/null
+    for _ in $(seq 1 50); do                # 5 s to disappear
+      kill -0 "$daemon_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+  fi
+  kill -0 "$daemon_pid" 2>/dev/null && return 1
+  wait "$daemon_pid" 2>/dev/null
+  fusermount3 -uz "$DEMO/mnt" 2>/dev/null
+  ! mounted
+}
+for _ in $(seq 1 150); do                   # wait up to ~30 s for the mount
+  mounted && break
+  kill -0 "$daemon_pid" 2>/dev/null || {
+    echo "torrentfs exited before mounting — log:"
+    cat "$DEMO/daemon.log"; exit 1
+  }
+  sleep 0.2
+done
+mounted || {
+  echo "torrentfs did not mount within ~30 s — log:"
+  cat "$DEMO/daemon.log"
+  stop_daemon || {
+    echo "could not confirm a clean stop — demo files kept at $DEMO"
+    printf 'recover: fusermount3 -uz %q; the daemon exits once the mount is gone; then inspect %q\n' "$DEMO/mnt" "$DEMO"
+  }
+  exit 1
+}
+
+cp "$DEMO/sample/movie.torrent" "$DEMO/mnt/metadata/"
+ls "$DEMO/mnt/data/"                     # movie.torrent
+ls "$DEMO/mnt/data/movie.torrent/movie/" # file_A  file_B  subdir
+head -c 512 "$DEMO/mnt/data/movie.torrent/movie/file_A"
+cat "$DEMO/mnt/data/movie.torrent/.stats"
+```
+
+A `.torrent` copied into `metadata/` is projected under `data/` before `cp`
+returns. `head -c 512` reads the first 512 bytes — `aaa…`, the sample payload's
+fill byte — and downloads the pieces covering that range plus the read's
+prefetch window, not the whole torrent. `.stats` reports that torrent's peer,
+piece and cache state; reading the same range again is served from the cache.
+
+Readiness comes from the kernel mount table (`findmnt`), not from a log line,
+so `RUST_LOG=warn` or a redirect cannot hide it. The stop path is bounded too:
+TERM gets 10 s, then KILL gets 5 s, then a lazy unmount and a final `findmnt`
+check. If the daemon is still alive or the mount cannot be confirmed gone, the
+block reports recovery steps, keeps the demo files, and exits before the
+import — nothing is copied into a dead mount.
+
+### 3. Unmount and clean up
+
+```bash
+fusermount3 -u "$DEMO/mnt" || {          # for a root mount: sudo umount "$DEMO/mnt"
+  echo "unmount failed — nothing deleted"; exit 1
+}
+for _ in $(seq 1 100); do                # 10 s for this daemon to exit
+  kill -0 "$daemon_pid" 2>/dev/null || break
+  sleep 0.1
+done
+kill -0 "$daemon_pid" 2>/dev/null && {
+  echo "daemon still running after the unmount — nothing deleted"
+  printf 'recover: fusermount3 -uz %q; the daemon exits once the mount is gone; then inspect %q\n' "$DEMO/mnt" "$DEMO"; exit 1
+}
+wait "$daemon_pid"; daemon_status=$?     # 102 after an external unmount
+[ "$daemon_status" -eq 102 ] || { echo "daemon exited with $daemon_status — nothing deleted"; exit 1; }
+! findmnt -rno TARGET "$DEMO/mnt" >/dev/null || { echo "still mounted — nothing deleted"; exit 1; }
+rm -rf "$DEMO"                           # only after the unmount and this daemon's exit
+```
+
+`fusermount3 -u` detaches the mount and this daemon then exits with status 102.
+Every step is bounded and guards the next: the unmount must succeed, the daemon
+must exit within 10 s, `wait` must report 102, and `findmnt` must show nothing —
+otherwise the block reports recovery steps and stops before `rm -rf`, so
+nothing is deleted while the mount or the daemon is still live. Recovery works
+only through the mountpoint and never signals a PID that may since belong to
+another process. `rm -rf` then
+removes only the fresh demo directory from step 1 — the default state directory
+and any pre-existing mountpoint stay untouched. Ctrl-C in terminal 1 stops the
+sample swarm; in terminal 2 the daemon is backgrounded, so stop it with the
+commands above. Deleting `$DEMO` before the daemon has exited makes its cache
+flush fail, which is why the order matters. The demo redirects every state path
+under `$DEMO/state`; omit `--db` / `--cache` only when you mean to use
+`$XDG_DATA_HOME/torrentfs` (`~/.local/share/torrentfs` by default) for real,
+and then delete that directory yourself to forget imported torrents and cached
+pieces.
 
 ### Docker (rootful, host-visible mount)
 
@@ -71,6 +221,8 @@ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN \
   -v /host/torrentfs-state:/home/torrentfs/.local/share/torrentfs \
   ghcr.io/tsic404/torrentfs:main
 ```
+
+Stop the container with `docker stop` (add `--name torrentfs` to the `docker run` above to address it): a graceful stop also unmounts the host-visible mountpoint. A forced kill that leaves a stale host mount, and the recovery from it, are in [Shutdown, restart, and stale mounts](#shutdown-restart-and-stale-mounts).
 
 The daemon runs as UID/GID 1000 in a rootful container, so a state volume owned
 by anyone else is re-homed on startup. The entrypoint probes the tree
@@ -221,8 +373,9 @@ silence it (`dd … status=none`).
 
 ### Low-peer troubleshooting
 
-A read that cannot be served inside the wait budget returns the prefix of
-pieces that did complete as a short read, and fails with `ENODATA`
+A read that needs pieces the cache does not hold and cannot be served inside
+the wait budget returns the prefix of the pieces that did complete as a short
+read, and fails with `ENODATA`
 ("No data available") when nothing completed. On a swarm with few peers that
 is expected behaviour, not a filesystem fault — and the errno never carries
 the reason. The cause is observable in the per-torrent `.stats` while the read
@@ -429,6 +582,12 @@ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN \
 | `infrastructure` | Concrete implementations: `db` (SQLite), `download` (libtorrent session), `cache` (LRU piece cache), `config` (TOML), `metadata` (.torrent parsing) |
 
 Dependency direction: `domain` has no dependency on `infrastructure`; `infrastructure` implements `domain` traits.
+
+## Testing
+
+`cargo test --locked --workspace` runs the unit and integration suites; `cargo test --test acceptance` runs the acceptance suite, whose case ids map to the design's acceptance criteria. The shell harnesses under `ci/tests/` need a FUSE-capable environment (`/dev/fuse`, `fusermount3`); their own headers state the prerequisites.
+
+The design — scope, contracts, acceptance criteria and the ADRs — is kept in [tsic/torrentfs-design](https://gitea.tsic.top/tsic/torrentfs-design) (sign-in required). Report bugs and ask questions on [GitHub Issues](https://github.com/tsic404/torrentfs/issues); there is no separate support channel.
 
 ## License
 
