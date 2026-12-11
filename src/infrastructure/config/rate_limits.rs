@@ -60,3 +60,53 @@ impl WriteJson for RateLimitsConfig {
         json_field_bool!(map, self, rate_limit_ip_overhead);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limits__zero_is_unlimited_and_negative_or_over_i32_is_rejected() {
+        assert!(RateLimitsConfig::default().validate().is_ok());
+        assert!(
+            RateLimitsConfig {
+                download_rate_limit: Some(0),
+                upload_rate_limit: Some(0),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok(),
+            "0 means unlimited and is legal"
+        );
+
+        let negative = RateLimitsConfig {
+            download_rate_limit: Some(-1),
+            ..Default::default()
+        };
+        let err = negative.validate().expect_err("negative limit is rejected");
+        assert!(err.contains("download_rate_limit"), "{err}");
+
+        let over_max = RateLimitsConfig {
+            upload_rate_limit: Some(i64::from(i32::MAX) + 1),
+            ..Default::default()
+        };
+        let err = over_max.validate().expect_err("over i32::MAX is rejected");
+        assert!(err.contains("upload_rate_limit"), "{err}");
+
+        let mut map = serde_json::Map::new();
+        RateLimitsConfig {
+            download_rate_limit: Some(2_048),
+            rate_limit_utp: Some(true),
+            ..Default::default()
+        }
+        .write_json(&mut map);
+        assert_eq!(
+            map.get("download_rate_limit"),
+            Some(&serde_json::Value::from(2_048))
+        );
+        assert_eq!(
+            map.get("rate_limit_utp"),
+            Some(&serde_json::Value::from(true))
+        );
+    }
+}

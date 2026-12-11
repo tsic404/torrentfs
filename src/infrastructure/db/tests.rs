@@ -1917,7 +1917,10 @@ fn test_rename_metadata_directory_non_ascii_prefix_keeps_suffix() {
     let top = db
         .get_torrent_by_filename_and_source_path("top.torrent", "films")
         .unwrap();
-    assert!(top.is_some(), "the exact source_path must follow the rename");
+    assert!(
+        top.is_some(),
+        "the exact source_path must follow the rename"
+    );
     let nested = db
         .get_torrent_by_filename_and_source_path("nested.torrent", "films/子目录")
         .unwrap();
@@ -1937,15 +1940,8 @@ fn test_rename_metadata_directory_case_variant_prefix_untouched() {
     db.ensure_metadata_directories("Movies/other").unwrap();
     db.insert_torrent("movies/sub", "Lower", "lower.torrent", 100, "h-lower", 1)
         .unwrap();
-    db.insert_torrent(
-        "Movies/other",
-        "Upper",
-        "upper.torrent",
-        200,
-        "h-upper",
-        1,
-    )
-    .unwrap();
+    db.insert_torrent("Movies/other", "Upper", "upper.torrent", 200, "h-upper", 1)
+        .unwrap();
 
     db.rename_metadata_directory("movies", "films", "films")
         .unwrap();
@@ -1992,17 +1988,1244 @@ fn test_reopen_after_lost_user_version_succeeds_and_keeps_data() {
         conn.pragma_update(None, "user_version", 5).unwrap();
     }
 
-    let db = Database::open(&db_path)
-        .expect("reopening after a lost user_version stamp must succeed");
+    let db =
+        Database::open(&db_path).expect("reopening after a lost user_version stamp must succeed");
     let version: i64 = db
         .conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7, "the stamp must be repaired to the current schema");
+    assert_eq!(
+        version, 7,
+        "the stamp must be repaired to the current schema"
+    );
 
     let torrent = db
         .get_torrent_by_filename_and_source_path("kept.torrent", "shelf")
         .unwrap()
         .expect("the row inserted before the simulated crash must survive");
     assert_eq!(torrent.info_hash, "h-kept");
+}
+
+/// `Database` implements `TorrentRepository` and `FileRepository` by
+/// delegating to its inherent operations. Call every trait method through
+/// the trait (UFCS) so a missing or mis-wired delegation fails here
+/// instead of only in a caller that happens to use the trait object.
+#[test]
+fn repository_traits__delegate_every_operation_to_the_database() {
+    use crate::domain::repository::{FileRepository, TorrentRepository};
+
+    let mut db = Database::open_in_memory().unwrap();
+    let files = vec![
+        FileEntry {
+            path: "name/a.bin".to_string(),
+            size: 4,
+        },
+        FileEntry {
+            path: "name/b.bin".to_string(),
+            size: 6,
+        },
+        FileEntry {
+            path: "c.bin".to_string(),
+            size: 2,
+        },
+    ];
+    let id = match TorrentRepository::insert_torrent_with_files(
+        &mut db,
+        "",
+        "name",
+        "n.torrent",
+        12,
+        "hash-repository",
+        3,
+        &files,
+    )
+    .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+
+    TorrentRepository::set_torrent_data(&mut db, id, b"torrent-bytes").unwrap();
+    TorrentRepository::set_resume_data(&mut db, id, b"resume-bytes").unwrap();
+    TorrentRepository::set_torrent_status(&mut db, id, &TorrentStatus::Seeding).unwrap();
+    let stored = TorrentRepository::get_torrent_by_id(&db, id)
+        .unwrap()
+        .expect("row exists");
+    assert_eq!(
+        stored.torrent_data.as_deref(),
+        Some(&b"torrent-bytes"[..]),
+        "set_torrent_data must persist the bytes it was given"
+    );
+    assert_eq!(
+        stored.resume_data.as_deref(),
+        Some(&b"resume-bytes"[..]),
+        "set_resume_data must persist the bytes it was given"
+    );
+    assert_eq!(
+        stored.status,
+        TorrentStatus::Seeding,
+        "set_torrent_status must persist the requested status"
+    );
+
+    assert!(TorrentRepository::get_torrent_by_id(&db, id)
+        .unwrap()
+        .is_some());
+    assert!(TorrentRepository::get_torrent_by_source_path(&db, "")
+        .unwrap()
+        .is_some());
+    assert!(
+        TorrentRepository::get_torrent_by_info_hash(&db, "hash-repository")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        TorrentRepository::get_torrent_by_filename_and_source_path(&db, "n.torrent", "")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        TorrentRepository::get_torrent_id_by_name_and_source_path(&db, "name", "").unwrap(),
+        Some(id)
+    );
+    assert_eq!(TorrentRepository::get_all_torrents(&db).unwrap().len(), 1);
+    assert_eq!(
+        TorrentRepository::get_torrents_by_status(&db, &TorrentStatus::Seeding)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        TorrentRepository::get_torrents_by_source_path(&db, "")
+            .unwrap()
+            .len(),
+        1
+    );
+    let (_, _, seeding, _, total) = TorrentRepository::get_torrent_counts_by_status(&db).unwrap();
+    assert!(seeding >= 1 && total >= 1);
+    assert_eq!(
+        TorrentRepository::get_torrents_by_infohash(&db, "hash-repository")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // File and metadata-directory operations.
+    let files_by_id = FileRepository::get_files_by_torrent_id(&db, id).unwrap();
+    assert_eq!(files_by_id.len(), 3);
+    let root_files = FileRepository::get_root_files(&db, id).unwrap();
+    assert_eq!(
+        root_files.len(),
+        1,
+        "the flat root-level file must be listed"
+    );
+    assert_eq!(root_files[0].name, "c.bin");
+    assert_eq!(root_files[0].path, "c.bin");
+    assert_eq!(root_files[0].size, 2);
+    let root_dirs = FileRepository::get_torrent_directories_by_parent(&db, None, id).unwrap();
+    let root = root_dirs.first().expect("the torrent root directory");
+    assert_eq!(
+        FileRepository::get_files_in_directory(&db, root.id)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        FileRepository::get_torrent_file_by_name(&db, id, Some(root.id), "b.bin")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        FileRepository::get_all_files_under_directory(&db, root.id)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(FileRepository::get_file_by_path(&db, id, "name/b.bin")
+        .unwrap()
+        .is_some());
+    assert!(
+        FileRepository::get_file_by_path(&db, id, "c.bin")
+            .unwrap()
+            .is_some(),
+        "a root-level file must resolve by its own path"
+    );
+    assert!(FileRepository::get_subdirectory_ids(&db, root.id)
+        .unwrap()
+        .is_empty());
+    assert!(FileRepository::get_torrent_directory(&db, id, None, "name")
+        .unwrap()
+        .is_some());
+    assert!(FileRepository::get_torrent_directory_by_id(&db, root.id)
+        .unwrap()
+        .is_some());
+
+    FileRepository::ensure_metadata_directories(&mut db, "shelf/deep").unwrap();
+    let directories = FileRepository::get_all_metadata_directories(&db).unwrap();
+    assert!(
+        directories
+            .iter()
+            .any(|(_, _, name, path)| name == "deep" && path == "shelf/deep"),
+        "ensure_metadata_directories must create the named row: {directories:?}"
+    );
+    assert_eq!(
+        FileRepository::get_source_path_prefixes(&db, "shelf").unwrap(),
+        vec!["deep".to_string()]
+    );
+    FileRepository::rename_metadata_directory(&mut db, "shelf/deep", "renamed", "shelf/renamed")
+        .unwrap();
+    let directories = FileRepository::get_all_metadata_directories(&db).unwrap();
+    assert!(
+        !directories
+            .iter()
+            .any(|(_, _, _, path)| path == "shelf/deep"),
+        "the old metadata path must be gone: {directories:?}"
+    );
+    assert!(
+        directories
+            .iter()
+            .any(|(_, _, name, path)| name == "renamed" && path == "shelf/renamed"),
+        "the renamed metadata row must exist: {directories:?}"
+    );
+    FileRepository::delete_metadata_directory(&mut db, "shelf/renamed").unwrap();
+    assert!(
+        !FileRepository::get_all_metadata_directories(&db)
+            .unwrap()
+            .iter()
+            .any(|(_, _, _, path)| path == "shelf/renamed"),
+        "delete_metadata_directory must remove the row"
+    );
+
+    // A second torrent inserted without files covers the plain trait
+    // insert and `insert_files`, then the mutating torrent operations.
+    let id2 = match TorrentRepository::insert_torrent(
+        &mut db,
+        "src2",
+        "second",
+        "second.torrent",
+        3,
+        "hash-repository-2",
+        1,
+    )
+    .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    FileRepository::insert_files(
+        &mut db,
+        id2,
+        &[FileEntry {
+            path: "c.bin".to_string(),
+            size: 3,
+        }],
+    )
+    .unwrap();
+    let id2_files = FileRepository::get_files_by_torrent_id(&db, id2).unwrap();
+    assert_eq!(id2_files.len(), 1);
+    assert_eq!(id2_files[0].path, "c.bin");
+    TorrentRepository::rename_torrent(&mut db, id2, "renamed.torrent", "src3").unwrap();
+    let renamed = TorrentRepository::get_torrent_by_id(&db, id2)
+        .unwrap()
+        .expect("the renamed row must survive");
+    assert_eq!(renamed.filename, "renamed.torrent");
+    assert_eq!(renamed.source_path, "src3");
+    assert!(
+        TorrentRepository::get_torrent_by_filename_and_source_path(&db, "second.torrent", "src2")
+            .unwrap()
+            .is_none(),
+        "the old filename/source pair must no longer resolve"
+    );
+    TorrentRepository::delete_torrent(&mut db, id2).unwrap();
+    assert!(
+        TorrentRepository::get_torrent_by_id(&db, id2)
+            .unwrap()
+            .is_none(),
+        "delete_torrent must remove the row"
+    );
+    assert!(
+        FileRepository::get_files_by_torrent_id(&db, id2)
+            .unwrap()
+            .is_empty(),
+        "delete_torrent must remove the torrent's files"
+    );
+}
+
+/// A database from the oldest schema (`user_version = 1`, before the v2
+/// columns) must upgrade through v2..v7 in one `open`, keep its torrent and
+/// child rows, and end at the current schema with the v7 lookup indexes.
+#[test]
+fn open_v1_database__upgrades_through_every_version_and_keeps_rows() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("legacy-v1.db");
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+
+             CREATE TABLE torrents (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 info_hash TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 total_size INTEGER NOT NULL,
+                 source_path TEXT NOT NULL DEFAULT '',
+                 created_at DATETIME NOT NULL DEFAULT (datetime('now')),
+                 UNIQUE(info_hash, source_path)
+             );
+
+             CREATE TABLE torrent_directories (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 torrent_id INTEGER NOT NULL,
+                 parent_id INTEGER,
+                 name TEXT NOT NULL,
+                 FOREIGN KEY (torrent_id) REFERENCES torrents(id) ON DELETE CASCADE,
+                 FOREIGN KEY (parent_id) REFERENCES torrent_directories(id) ON DELETE CASCADE
+             );
+
+             CREATE TABLE directory_closure (
+                 ancestor_id INTEGER NOT NULL,
+                 descendant_id INTEGER NOT NULL,
+                 depth INTEGER NOT NULL,
+                 PRIMARY KEY (ancestor_id, descendant_id)
+             );
+
+             CREATE TABLE torrent_files (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 torrent_id INTEGER NOT NULL,
+                 directory_id INTEGER,
+                name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                piece_start INTEGER,
+                piece_end INTEGER,
+                 FOREIGN KEY (torrent_id) REFERENCES torrents(id) ON DELETE CASCADE,
+                 FOREIGN KEY (directory_id) REFERENCES torrent_directories(id) ON DELETE CASCADE
+             );
+
+             INSERT INTO torrents (info_hash, name, total_size, source_path)
+                 VALUES ('h-legacy', 'Legacy', 300, 'legacy');
+             INSERT INTO torrent_directories (torrent_id, parent_id, name)
+                 VALUES (1, NULL, 'dir');
+             INSERT INTO torrent_files (torrent_id, directory_id, name, size)
+                 VALUES (1, 1, 'payload.bin', 300);
+             INSERT INTO directory_closure (ancestor_id, descendant_id, depth)
+                 VALUES (1, 1, 0);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+
+    let db = Database::open(&path).unwrap();
+
+    let version: i64 = db
+        .conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+
+    let torrent = db.get_torrent_by_source_path("legacy").unwrap().unwrap();
+    assert_eq!(torrent.name, "Legacy");
+    assert_eq!(
+        torrent.filename, "Legacy",
+        "v4 must seed filename from name"
+    );
+    assert_eq!(torrent.info_hash, "h-legacy");
+    assert_eq!(torrent.total_size, 300);
+    assert_eq!(torrent.file_count, 1, "v2 default file_count");
+    assert_eq!(torrent.status, TorrentStatus::Pending, "v2 default status");
+    assert!(torrent.torrent_data.is_none());
+    assert!(torrent.resume_data.is_none());
+
+    let source_id = torrent.id;
+    let files = db.get_files_by_torrent_id(source_id).unwrap();
+    assert_eq!(files.len(), 1, "the legacy file row must survive");
+    assert_eq!(files[0].name, "payload.bin");
+    assert_eq!(files[0].size, 300);
+    assert_eq!(files[0].directory_id, Some(1));
+
+    let dirs = db
+        .get_torrent_directories_by_parent(None, source_id)
+        .unwrap();
+    assert_eq!(dirs.len(), 1, "the legacy directory row must survive");
+    assert_eq!(dirs[0].name, "dir");
+
+    let closure_rows: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM directory_closure", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(closure_rows, 1, "the legacy closure row must survive");
+
+    for index in [
+        "idx_torrent_files_dir_name",
+        "idx_torrent_dirs_torrent_parent_name",
+        "idx_torrents_content_hash",
+        "idx_torrent_sources_source_path",
+    ] {
+        assert!(index_exists(&db.conn, index), "missing {index}");
+    }
+    assert_eq!(
+        db.get_source_path_prefixes("").unwrap(),
+        vec!["legacy".to_string()],
+        "the v3 metadata backfill must create the legacy source directory"
+    );
+}
+
+/// Build a `user_version = 5` database (content rows carry `filename` and the
+/// merged `(source_path, filename)` uniqueness) for raw v6 fixtures.
+fn build_v5_database(path: &std::path::Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    Database::migrate_v1(&conn).unwrap();
+    Database::migrate_v3(&conn).unwrap();
+    Database::migrate_v4(&conn).unwrap();
+    conn.pragma_update(None, "user_version", 4).unwrap();
+    Database::migrate_v5(&conn).unwrap();
+    conn
+}
+
+/// v6 must fold torrent rows with identical `.torrent` bytes into one content
+/// row, keep one source row per (source_path, filename), and retain the
+/// canonical (lowest-id) row's download state and file tree.
+#[test]
+fn migrate_v6__collapses_identical_bytes_and_keeps_lowest_id_state_and_files() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v5-dedup.db");
+
+    {
+        let conn = build_v5_database(&path);
+        conn.execute(
+            "INSERT INTO torrents (info_hash, name, total_size, file_count, status,
+                 source_path, torrent_data, resume_data, created_at, filename)
+             VALUES ('h1', 'First', 100, 1, 'seeding', 'alpha',
+                 CAST('identical-bytes' AS BLOB), CAST('resume-first' AS BLOB), '2020-01-01 00:00:00', 'first.torrent')",
+            [],
+        )
+        .unwrap();
+        let first_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO torrents (info_hash, name, total_size, file_count, status,
+                 source_path, torrent_data, resume_data, created_at, filename)
+             VALUES ('h1', 'Second', 100, 1, 'seeding', 'beta',
+                 CAST('identical-bytes' AS BLOB), CAST('resume-second' AS BLOB), '2021-01-01 00:00:00', 'second.torrent')",
+            [],
+        )
+        .unwrap();
+        let second_id = conn.last_insert_rowid();
+
+        for (torrent_id, dir_name, file_name) in [
+            (first_id, "first-dir", "first.bin"),
+            (second_id, "second-dir", "second.bin"),
+        ] {
+            conn.execute(
+                "INSERT INTO torrent_directories (torrent_id, parent_id, name) VALUES (?1, NULL, ?2)",
+                rusqlite::params![torrent_id, dir_name],
+            )
+            .unwrap();
+            let dir_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO torrent_files (torrent_id, directory_id, name, size) VALUES (?1, ?2, ?3, 10)",
+                rusqlite::params![torrent_id, dir_id, file_name],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO directory_closure (ancestor_id, descendant_id, depth) VALUES (?1, ?1, 0)",
+                rusqlite::params![dir_id],
+            )
+            .unwrap();
+        }
+    }
+
+    let db = Database::open(&path).unwrap();
+
+    let first = db
+        .get_torrent_by_filename_and_source_path("first.torrent", "alpha")
+        .unwrap()
+        .unwrap();
+    let second = db
+        .get_torrent_by_filename_and_source_path("second.torrent", "beta")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first.torrent_id, second.torrent_id,
+        "identical bytes must share one content row"
+    );
+    assert_ne!(first.id, second.id, "each source path keeps its own entry");
+    assert_eq!(
+        first.resume_data.as_deref(),
+        Some(&b"resume-first"[..]),
+        "the canonical (lowest-id) content state must be kept"
+    );
+    assert_eq!(
+        second.created_at, "2020-01-01 00:00:00",
+        "both sources must see the canonical content row"
+    );
+
+    let content_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(content_count, 1);
+    let source_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrent_sources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(source_count, 2);
+    let content_hash: String = db
+        .conn
+        .query_row("SELECT content_hash FROM torrents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(content_hash, content_hash_of(b"identical-bytes"));
+
+    let shared_files = db.get_files_by_torrent_id(second.id).unwrap();
+    assert_eq!(
+        shared_files.len(),
+        1,
+        "collapsed content keeps one file list"
+    );
+    assert_eq!(shared_files[0].name, "first.bin");
+    let shared_dirs = db
+        .get_torrent_directories_by_parent(None, second.id)
+        .unwrap();
+    assert_eq!(shared_dirs.len(), 1);
+    assert_eq!(shared_dirs[0].name, "first-dir");
+
+    let closure_rows: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM directory_closure", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        closure_rows, 1,
+        "the collapsed duplicate's directory closure rows must be deleted"
+    );
+    assert!(index_exists(&db.conn, "idx_torrent_sources_source_path"));
+}
+
+/// Rows without raw bytes cannot be deduplicated by content hash, so v6 must
+/// keep each as its own content row and keep each source's file list apart.
+#[test]
+fn migrate_v6__keeps_null_data_rows_as_distinct_contents() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v5-null-data.db");
+
+    {
+        let conn = build_v5_database(&path);
+        for (source_path, filename, dir_name, file_name) in [
+            ("alpha", "alpha.torrent", "alpha-dir", "alpha.bin"),
+            ("beta", "beta.torrent", "beta-dir", "beta.bin"),
+        ] {
+            conn.execute(
+                "INSERT INTO torrents (info_hash, name, total_size, file_count, status,
+                     source_path, torrent_data, resume_data, created_at, filename)
+                 VALUES ('h-null', 'Null', 50, 1, 'pending', ?1, NULL, NULL,
+                     '2022-02-02 00:00:00', ?2)",
+                rusqlite::params![source_path, filename],
+            )
+            .unwrap();
+            let torrent_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO torrent_directories (torrent_id, parent_id, name) VALUES (?1, NULL, ?2)",
+                rusqlite::params![torrent_id, dir_name],
+            )
+            .unwrap();
+            let dir_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO torrent_files (torrent_id, directory_id, name, size) VALUES (?1, ?2, ?3, 25)",
+                rusqlite::params![torrent_id, dir_id, file_name],
+            )
+            .unwrap();
+        }
+    }
+
+    let db = Database::open(&path).unwrap();
+
+    let alpha = db
+        .get_torrent_by_filename_and_source_path("alpha.torrent", "alpha")
+        .unwrap()
+        .unwrap();
+    let beta = db
+        .get_torrent_by_filename_and_source_path("beta.torrent", "beta")
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        alpha.torrent_id, beta.torrent_id,
+        "rows without bytes must not collapse into one content row"
+    );
+    assert!(alpha.torrent_data.is_none());
+    assert!(beta.torrent_data.is_none());
+
+    let content_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(content_count, 2);
+    let hashed_rows: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM torrents WHERE content_hash = ''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hashed_rows, 2, "NULL data rows get an empty content hash");
+
+    let alpha_files = db.get_files_by_torrent_id(alpha.id).unwrap();
+    assert_eq!(alpha_files.len(), 1);
+    assert_eq!(alpha_files[0].name, "alpha.bin");
+    let beta_files = db.get_files_by_torrent_id(beta.id).unwrap();
+    assert_eq!(beta_files.len(), 1);
+    assert_eq!(beta_files[0].name, "beta.bin");
+}
+
+/// A metadata tree lost from the state database (but still implied by the
+/// persisted source paths) must be rebuilt on demand.
+#[test]
+fn rebuild_metadata_directories__restores_the_directory_chain_from_source_paths() {
+    let mut db = Database::open_in_memory().unwrap();
+    db.insert_torrent("a/b", "T1", "t1.torrent", 10, "h1", 1)
+        .unwrap();
+    db.insert_torrent("c", "T2", "t2.torrent", 20, "h2", 1)
+        .unwrap();
+
+    db.conn
+        .execute_batch("DELETE FROM metadata_directories;")
+        .unwrap();
+    assert!(
+        db.get_source_path_prefixes("").unwrap().is_empty(),
+        "the fixture must start with no metadata directories"
+    );
+
+    db.rebuild_metadata_directories().unwrap();
+
+    assert_eq!(
+        db.get_source_path_prefixes("").unwrap(),
+        vec!["a".to_string(), "c".to_string()]
+    );
+    assert_eq!(
+        db.get_source_path_prefixes("a").unwrap(),
+        vec!["b".to_string()]
+    );
+}
+
+#[test]
+fn total_changes__counts_written_rows_and_does_not_advance_on_a_duplicate() {
+    let mut db = Database::open_in_memory().unwrap();
+    let before = db.total_changes();
+
+    let id = match db
+        .insert_torrent("", "T", "t.torrent", 10, "h1", 1)
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    assert_eq!(
+        db.total_changes() - before,
+        2,
+        "one torrents row plus one torrent_sources row"
+    );
+
+    let after_insert = db.total_changes();
+    let duplicate = db
+        .insert_torrent("", "T", "t.torrent", 10, "h1", 1)
+        .unwrap();
+    assert_eq!(duplicate, InsertTorrentResult::Duplicate(id));
+    assert_eq!(
+        db.total_changes(),
+        after_insert,
+        "a duplicate insert writes nothing"
+    );
+
+    db.set_torrent_status(id, &TorrentStatus::Seeding).unwrap();
+    assert_eq!(db.total_changes() - after_insert, 1);
+}
+
+/// The nested directory helpers must scope to the requested parent: direct
+/// children only, never a grandchild.
+#[test]
+fn nested_directories__children_are_listed_by_parent_but_grandchildren_are_not() {
+    let mut db = Database::open_in_memory().unwrap();
+    let source_id = match db
+        .insert_torrent_with_files(
+            "src",
+            "T",
+            "t.torrent",
+            600,
+            "h",
+            6,
+            &[
+                FileEntry {
+                    path: "a/b/x.bin".to_string(),
+                    size: 1,
+                },
+                FileEntry {
+                    path: "a/c/y.bin".to_string(),
+                    size: 2,
+                },
+                FileEntry {
+                    path: "a/b/d/z.bin".to_string(),
+                    size: 3,
+                },
+            ],
+        )
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+
+    let a = db
+        .get_torrent_directory(source_id, None, "a")
+        .unwrap()
+        .unwrap();
+    let b = db
+        .get_torrent_directory(source_id, Some(a.id), "b")
+        .unwrap()
+        .unwrap();
+    let c = db
+        .get_torrent_directory(source_id, Some(a.id), "c")
+        .unwrap()
+        .unwrap();
+    let d = db
+        .get_torrent_directory(source_id, Some(b.id), "d")
+        .unwrap()
+        .unwrap();
+
+    let mut child_ids = db.get_subdirectory_ids(a.id).unwrap();
+    child_ids.sort_unstable();
+    assert_eq!(child_ids, vec![b.id, c.id]);
+    assert!(
+        !child_ids.contains(&d.id),
+        "a grandchild is not a direct child"
+    );
+
+    let listed = db
+        .get_torrent_directories_by_parent(Some(a.id), source_id)
+        .unwrap();
+    let mut names: Vec<&str> = listed.iter().map(|dir| dir.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["b", "c"]);
+    for dir in &listed {
+        assert_eq!(dir.parent_id, Some(a.id));
+        assert_eq!(dir.torrent_id, a.torrent_id);
+    }
+
+    let fetched = db.get_torrent_directory_by_id(b.id).unwrap().unwrap();
+    assert_eq!(fetched.name, "b");
+    assert_eq!(fetched.parent_id, Some(a.id));
+    assert_eq!(fetched.torrent_id, a.torrent_id);
+    assert!(db.get_torrent_directory_by_id(9999).unwrap().is_none());
+}
+
+#[test]
+fn get_file_by_path__distinguishes_root_nested_and_unknown_paths() {
+    let mut db = Database::open_in_memory().unwrap();
+    let source_id = match db
+        .insert_torrent_with_files(
+            "src",
+            "T",
+            "t.torrent",
+            66,
+            "h",
+            3,
+            &[
+                FileEntry {
+                    path: "root.txt".to_string(),
+                    size: 11,
+                },
+                FileEntry {
+                    path: "a/b.txt".to_string(),
+                    size: 22,
+                },
+                FileEntry {
+                    path: "a/c.txt".to_string(),
+                    size: 33,
+                },
+            ],
+        )
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    let a = db
+        .get_torrent_directory(source_id, None, "a")
+        .unwrap()
+        .unwrap();
+
+    let root = db
+        .get_file_by_path(source_id, "root.txt")
+        .unwrap()
+        .expect("root file");
+    assert_eq!(root.size, 11);
+    assert_eq!(root.directory_id, None);
+    assert_eq!(root.path, "root.txt");
+
+    let nested = db
+        .get_file_by_path(source_id, "a/b.txt")
+        .unwrap()
+        .expect("nested file");
+    assert_eq!(nested.size, 22);
+    assert_eq!(nested.directory_id, Some(a.id));
+    assert_eq!(nested.path, "a/b.txt");
+
+    assert!(db
+        .get_file_by_path(source_id, "a/missing.txt")
+        .unwrap()
+        .is_none());
+    assert!(db
+        .get_file_by_path(source_id, "missing/b.txt")
+        .unwrap()
+        .is_none());
+    assert!(db.get_file_by_path(9999, "root.txt").unwrap().is_none());
+}
+
+#[test]
+fn file_lookups__unknown_source_returns_no_rows_or_none() {
+    let mut db = Database::open_in_memory().unwrap();
+    db.insert_torrent_with_files(
+        "src",
+        "T",
+        "t.torrent",
+        10,
+        "h",
+        1,
+        &[FileEntry {
+            path: "a.bin".to_string(),
+            size: 10,
+        }],
+    )
+    .unwrap();
+
+    assert!(db.get_files_by_torrent_id(9999).unwrap().is_empty());
+    assert!(db.get_root_files(9999).unwrap().is_empty());
+    assert!(db
+        .get_torrent_directories_by_parent(None, 9999)
+        .unwrap()
+        .is_empty());
+    assert!(db.get_torrent_directory(9999, None, "x").unwrap().is_none());
+    assert!(db
+        .get_torrent_file_by_name(9999, None, "a.bin")
+        .unwrap()
+        .is_none());
+    assert!(db.get_file_by_path(9999, "a.bin").unwrap().is_none());
+}
+
+/// Inserting the same metadata identity at two source paths reuses the content
+/// row while keeping one source entry per path.
+#[test]
+fn insert_torrent__matching_metadata_shares_one_content_row() {
+    let mut db = Database::open_in_memory().unwrap();
+    let first = match db
+        .insert_torrent("alpha", "T", "t.torrent", 10, "h1", 1)
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    let second = match db
+        .insert_torrent("beta", "T", "t.torrent", 10, "h1", 1)
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    assert_ne!(first, second);
+
+    let alpha = db.get_torrent_by_id(first).unwrap().unwrap();
+    let beta = db.get_torrent_by_id(second).unwrap().unwrap();
+    assert_eq!(alpha.torrent_id, beta.torrent_id);
+    let content_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(content_count, 1);
+    let source_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrent_sources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(source_count, 2);
+}
+
+#[test]
+fn set_torrent_state__unknown_source_leaves_the_table_unchanged() {
+    let mut db = Database::open_in_memory().unwrap();
+    let id = match db
+        .insert_torrent("src", "T", "t.torrent", 10, "h1", 1)
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    let before_torrents: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrents", [], |r| r.get(0))
+        .unwrap();
+
+    db.set_torrent_data(9999, b"bytes").unwrap();
+    db.set_resume_data(9999, b"resume").unwrap();
+    db.set_torrent_status(9999, &TorrentStatus::Error).unwrap();
+
+    let after_torrents: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after_torrents, before_torrents);
+    let torrent = db.get_torrent_by_id(id).unwrap().unwrap();
+    assert!(torrent.torrent_data.is_none());
+    assert!(torrent.resume_data.is_none());
+    assert_eq!(torrent.status, TorrentStatus::Pending);
+}
+
+#[test]
+fn move_torrent_replacing__returns_source_absent_and_keeps_the_destination() {
+    let mut db = Database::open_in_memory().unwrap();
+    let dest = match db
+        .insert_torrent_with_files(
+            "b",
+            "Dest",
+            "d.torrent",
+            5,
+            "h-dest",
+            1,
+            &[FileEntry {
+                path: "dest.bin".to_string(),
+                size: 5,
+            }],
+        )
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+
+    let result = db
+        .move_torrent_replacing("missing.torrent", "a", "d.torrent", "b")
+        .unwrap();
+    assert_eq!(result, MoveOverwriteResult::SourceAbsent);
+    assert!(
+        db.get_torrent_by_id(dest).unwrap().is_some(),
+        "SourceAbsent must not touch the destination"
+    );
+    let source_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrent_sources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(source_count, 1);
+}
+
+#[test]
+fn move_torrent_replacing__moves_onto_a_vacant_destination_without_creating_a_row() {
+    let mut db = Database::open_in_memory().unwrap();
+    let src = match db
+        .insert_torrent_with_files(
+            "a",
+            "Src",
+            "s.torrent",
+            5,
+            "h-src",
+            1,
+            &[FileEntry {
+                path: "src.bin".to_string(),
+                size: 5,
+            }],
+        )
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+
+    let result = db
+        .move_torrent_replacing("s.torrent", "a", "renamed.torrent", "c")
+        .unwrap();
+    assert_eq!(
+        result,
+        MoveOverwriteResult::Moved {
+            removed_target: None
+        }
+    );
+
+    let moved = db.get_torrent_by_id(src).unwrap().unwrap();
+    assert_eq!(moved.filename, "renamed.torrent");
+    assert_eq!(moved.source_path, "c");
+    assert_eq!(moved.info_hash, "h-src", "the content must be preserved");
+    assert!(db
+        .get_torrent_by_filename_and_source_path("s.torrent", "a")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.get_files_by_torrent_id(src).unwrap().len(),
+        1,
+        "the file list stays with the moved source"
+    );
+    let source_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrent_sources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(source_count, 1);
+    assert!(
+        db.get_source_path_prefixes("")
+            .unwrap()
+            .contains(&"c".to_string()),
+        "the destination metadata directory must be created"
+    );
+}
+
+#[test]
+fn move_torrent_replacing__deletes_the_replaced_destination_content_and_reports_it() {
+    let mut db = Database::open_in_memory().unwrap();
+    let src = match db
+        .insert_torrent_with_files(
+            "a",
+            "Src",
+            "s.torrent",
+            4,
+            "h-src",
+            1,
+            &[FileEntry {
+                path: "src.bin".to_string(),
+                size: 4,
+            }],
+        )
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    let dest = match db
+        .insert_torrent_with_files(
+            "b",
+            "Dest",
+            "d.torrent",
+            5,
+            "h-dest",
+            1,
+            &[FileEntry {
+                path: "dest.bin".to_string(),
+                size: 5,
+            }],
+        )
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+
+    let result = db
+        .move_torrent_replacing("s.torrent", "a", "d.torrent", "b")
+        .unwrap();
+    assert_eq!(
+        result,
+        MoveOverwriteResult::Moved {
+            removed_target: Some((dest, "h-dest".to_string()))
+        }
+    );
+
+    let moved = db.get_torrent_by_id(src).unwrap().unwrap();
+    assert_eq!(moved.filename, "d.torrent");
+    assert_eq!(moved.source_path, "b");
+    assert_eq!(moved.info_hash, "h-src");
+    let files = db.get_files_by_torrent_id(src).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].name, "src.bin",
+        "the source file list must survive"
+    );
+    assert!(db.get_torrent_by_id(dest).unwrap().is_none());
+    let content_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        content_count, 1,
+        "the orphaned destination content row must be deleted"
+    );
+}
+
+#[test]
+fn move_torrent_replacing__keeps_destination_content_shared_with_another_source() {
+    let mut db = Database::open_in_memory().unwrap();
+    let src = match db
+        .insert_torrent_with_files(
+            "a",
+            "Src",
+            "s.torrent",
+            4,
+            "h-src",
+            1,
+            &[FileEntry {
+                path: "src.bin".to_string(),
+                size: 4,
+            }],
+        )
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    let dest = match db
+        .insert_torrent_with_files(
+            "b",
+            "Dest",
+            "d.torrent",
+            5,
+            "h-dest",
+            1,
+            &[FileEntry {
+                path: "dest.bin".to_string(),
+                size: 5,
+            }],
+        )
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    // A second source path shares the destination's content row.
+    let other = match db
+        .insert_torrent("c", "Dest", "d.torrent", 5, "h-dest", 1)
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+
+    let result = db
+        .move_torrent_replacing("s.torrent", "a", "d.torrent", "b")
+        .unwrap();
+    assert_eq!(
+        result,
+        MoveOverwriteResult::Moved {
+            removed_target: Some((dest, "h-dest".to_string()))
+        }
+    );
+
+    assert!(
+        db.get_torrent_by_id(other).unwrap().is_some(),
+        "the other source of the shared content must survive"
+    );
+    let other_files = db.get_files_by_torrent_id(other).unwrap();
+    assert_eq!(other_files.len(), 1);
+    assert_eq!(other_files[0].name, "dest.bin");
+    let content_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM torrents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        content_count, 2,
+        "the shared destination content must not be deleted"
+    );
+    assert_eq!(
+        db.get_torrent_by_id(src).unwrap().unwrap().info_hash,
+        "h-src"
+    );
+}
+
+#[test]
+fn get_torrent_counts_by_status__counts_source_entries_not_content_rows() {
+    let mut db = Database::open_in_memory().unwrap();
+    let t1 = match db
+        .insert_torrent("a", "T1", "t1.torrent", 10, "h1", 1)
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    let t2 = match db
+        .insert_torrent("b", "T2", "t2.torrent", 20, "h2", 1)
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+    db.insert_torrent("c", "T3", "t3.torrent", 30, "h3", 1)
+        .unwrap();
+    // Shares t1's content row: the status count must include this source too.
+    db.insert_torrent("d", "T1 copy", "t1.torrent", 10, "h1", 1)
+        .unwrap();
+
+    db.set_torrent_status(t1, &TorrentStatus::Downloading)
+        .unwrap();
+    db.set_torrent_status(t2, &TorrentStatus::Seeding).unwrap();
+
+    let counts = db.get_torrent_counts_by_status().unwrap();
+    assert_eq!(
+        counts,
+        (1, 2, 1, 0, 4),
+        "pending, downloading, seeding, error, total counts source entries"
+    );
+}
+
+#[test]
+fn get_torrent_id_by_name_and_source_path__returns_none_for_unknown_pairs() {
+    let mut db = Database::open_in_memory().unwrap();
+    let id = match db
+        .insert_torrent("a", "Named", "t.torrent", 10, "h1", 1)
+        .unwrap()
+    {
+        InsertTorrentResult::Inserted(id) => id,
+        other => panic!("unexpected insert result: {other:?}"),
+    };
+
+    assert_eq!(
+        db.get_torrent_id_by_name_and_source_path("Named", "a")
+            .unwrap(),
+        Some(id)
+    );
+    assert_eq!(
+        db.get_torrent_id_by_name_and_source_path("Other", "a")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.get_torrent_id_by_name_and_source_path("Named", "b")
+            .unwrap(),
+        None
+    );
+}
+
+/// Creating the same metadata chain twice must reuse the rows, and the closure
+/// table must record the ancestor depths of the nested directories.
+#[test]
+fn ensure_metadata_directories__second_call_reuses_rows_and_records_closure_depths() {
+    let mut db = Database::open_in_memory().unwrap();
+    db.ensure_metadata_directories("a/b/c").unwrap();
+    db.ensure_metadata_directories("a/b/c").unwrap();
+
+    let dirs = db.get_all_metadata_directories().unwrap();
+    let mut paths: Vec<&str> = dirs.iter().map(|(_, _, _, path)| path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, vec!["a", "a/b", "a/b/c"]);
+
+    let a = dirs.iter().find(|(_, _, _, p)| p == "a").unwrap();
+    let b = dirs.iter().find(|(_, _, _, p)| p == "a/b").unwrap();
+    let c = dirs.iter().find(|(_, _, _, p)| p == "a/b/c").unwrap();
+    assert_eq!(a.1, None);
+    assert_eq!(b.1, Some(a.0));
+    assert_eq!(c.1, Some(b.0));
+
+    let closure_rows: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM metadata_directory_closure", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(closure_rows, 6, "three self rows plus three ancestor rows");
+    let a_to_c_depth: i64 = db
+        .conn
+        .query_row(
+            "SELECT depth FROM metadata_directory_closure WHERE ancestor_id = ?1 AND descendant_id = ?2",
+            rusqlite::params![a.0, c.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_to_c_depth, 2);
+
+    assert_eq!(
+        db.get_source_path_prefixes("a").unwrap(),
+        vec!["b".to_string()]
+    );
+    assert_eq!(
+        db.get_source_path_prefixes("a/b").unwrap(),
+        vec!["c".to_string()]
+    );
 }

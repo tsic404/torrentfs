@@ -635,6 +635,56 @@ read_timeout_secs = 10
         assert_eq!(config.timeouts.resolved_peer_wait_cap_secs(), Some(5));
     }
 
+
+    /// C-8.3.7: an explicit `misc.disable_hash_checks = true` is legal but
+    /// effective `false`; the downgrade notice names the requested and
+    /// effective values, while unset and explicit `false` stay silent. A
+    /// non-boolean value is still rejected by the type gate.
+    #[test]
+    fn disable_hash_checks_true__is_forced_false_with_one_downgrade_notice() {
+        let requested: TorrentfsConfig =
+            toml::from_str("[misc]\ndisable_hash_checks = true\n").unwrap();
+        let json = requested.to_settings_json();
+        assert!(
+            json.contains("\"disable_hash_checks\":false"),
+            "the effective value must be false: {json}"
+        );
+        assert!(
+            !json.contains("\"disable_hash_checks\":true"),
+            "the requested true must never reach libtorrent: {json}"
+        );
+        let notice = requested
+            .disable_hash_checks_downgrade_notice()
+            .expect("explicit true must produce the downgrade notice");
+        assert!(
+            notice.contains("requested value true, effective value false"),
+            "the notice must name both values: {notice}"
+        );
+
+        let unset = TorrentfsConfig::default();
+        assert_eq!(unset.disable_hash_checks_downgrade_notice(), None);
+        assert!(
+            !unset.to_settings_json().contains("disable_hash_checks"),
+            "an unset key must stay off the wire"
+        );
+
+        let explicit_false: TorrentfsConfig =
+            toml::from_str("[misc]\ndisable_hash_checks = false\n").unwrap();
+        assert_eq!(explicit_false.disable_hash_checks_downgrade_notice(), None);
+        assert!(
+            explicit_false
+                .to_settings_json()
+                .contains("\"disable_hash_checks\":false"),
+            "an explicit false passes through unchanged"
+        );
+
+        let non_boolean =
+            toml::from_str::<TorrentfsConfig>("[misc]\ndisable_hash_checks = \"true\"\n");
+        assert!(
+            non_boolean.is_err(),
+            "a non-boolean value must still be rejected"
+        );
+    }
     #[test]
     fn no_seeder_read_timeout_config__resolves_default_and_configured_seconds() {
         // Default: unset → the shipped no-seeder piece-wait window.

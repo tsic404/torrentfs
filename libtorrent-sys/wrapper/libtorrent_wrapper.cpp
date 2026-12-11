@@ -4035,3 +4035,68 @@ int lt_disk_io_test_completion_mailbox_stats(const char* piece_cache_dir,
     it->second->test_completion_mailbox_stats(pending, discarded, delivered);
     return 1;
 }
+
+#ifdef TORRENTFS_TEST_HOOKS
+// ---------------------------------------------------------------------------
+// Private test seam for the piece-publication contract (C-5.5.3).
+//
+// The isolation carriers for the write/fsync/rename failure contract must
+// drive the production `PieceStorage::write_block` / `finish_piece` path
+// without a libtorrent session.  These symbols are private: they are not in
+// the public header, and Rust declares them only under `#[cfg(test)]`.  They
+// construct a storage over a minimal torrent buffer and call the same method
+// the disk interface calls, so the failure result and the on-disk residue are
+// the production ones, not a copy of the decision.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct TestPieceStorage {
+    lt::torrent_info info;
+    lt::io_context ios;
+    std::shared_ptr<DiskWorkerPool> pool;
+    std::shared_ptr<TorrentLane> lane;
+    std::shared_ptr<PieceStorage> storage;
+    std::string info_hash;
+
+    TestPieceStorage(std::string base, std::string hash, lt::torrent_info ti)
+        : info(std::move(ti)),
+          pool(std::make_shared<DiskWorkerPool>([](std::function<void()>) {})),
+          lane(std::make_shared<TorrentLane>()),
+          info_hash(std::move(hash)) {
+        storage = std::make_shared<PieceStorage>(
+            base, info_hash, &info.files(), ios, pool, lane, true, false);
+        storage->ensure_pieces_dir();
+    }
+};
+
+} // namespace
+
+extern "C" void* lt_test_piece_storage_create(const char* base_path,
+    const char* info_hash_hex, const char* torrent_bytes, int len) {
+    if (!base_path || !info_hash_hex || !torrent_bytes || len <= 0) return nullptr;
+    try {
+        lt::error_code ec;
+        lt::bdecode_node node;
+        lt::bdecode(torrent_bytes, torrent_bytes + len, node, ec);
+        if (ec) return nullptr;
+        lt::torrent_info ti(node, ec);
+        if (ec) return nullptr;
+        return new TestPieceStorage(base_path, info_hash_hex, std::move(ti));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+extern "C" int lt_test_piece_storage_write_block(void* storage, int piece,
+    int offset, const char* buf, int size) {
+    if (!storage) return -1;
+    return static_cast<TestPieceStorage*>(storage)->storage->write_block(
+               piece, offset, buf, size)
+        ? 1
+        : 0;
+}
+
+extern "C" void lt_test_piece_storage_destroy(void* storage) {
+    delete static_cast<TestPieceStorage*>(storage);
+}
+#endif // TORRENTFS_TEST_HOOKS
