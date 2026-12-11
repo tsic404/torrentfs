@@ -2772,4 +2772,113 @@ mod tests {
             "stale pending file must be evicted"
         );
     }
+
+    // ── Pure path helpers ──
+
+    #[test]
+    fn is_legal_entry_name__accepts_plain_names_and_rejects_separators() {
+        assert!(super::is_legal_entry_name("file.txt"));
+        assert!(super::is_legal_entry_name("a b"));
+        assert!(super::is_legal_entry_name("目录"));
+        assert!(!super::is_legal_entry_name(""));
+        assert!(!super::is_legal_entry_name("."));
+        assert!(!super::is_legal_entry_name(".."));
+        assert!(!super::is_legal_entry_name("dir/file"));
+        assert!(!super::is_legal_entry_name("nul\0byte"));
+    }
+
+    #[test]
+    fn is_legal_relative_path__enforces_segment_legality_and_depth_cap() {
+        assert!(super::is_legal_relative_path("a"));
+        assert!(super::is_legal_relative_path("a/b/c.txt"));
+        assert!(!super::is_legal_relative_path(""));
+        assert!(!super::is_legal_relative_path("/a"));
+        assert!(!super::is_legal_relative_path("a/"));
+        assert!(!super::is_legal_relative_path("a//b"));
+        assert!(!super::is_legal_relative_path("a/./b"));
+        assert!(!super::is_legal_relative_path("a/../b"));
+
+        let at_cap = vec!["seg"; super::MAX_PENDING_PATH_DEPTH].join("/");
+        let over_cap = vec!["seg"; super::MAX_PENDING_PATH_DEPTH + 1].join("/");
+        assert!(super::is_legal_relative_path(&at_cap));
+        assert!(!super::is_legal_relative_path(&over_cap));
+    }
+
+    #[test]
+    fn relative_to_root__strips_only_the_root_component() {
+        assert_eq!(
+            super::relative_to_root("foo", "foo"),
+            Some("foo".to_string())
+        );
+        assert_eq!(
+            super::relative_to_root("foo/sub/file.txt", "foo"),
+            Some("sub/file.txt".to_string())
+        );
+        assert_eq!(super::relative_to_root("bar/file.txt", "foo"), None);
+        assert_eq!(super::relative_to_root("foobar/file.txt", "foo"), None);
+        assert_eq!(super::relative_to_root("", "foo"), None);
+    }
+
+    // ── Resolver helpers ──
+
+    #[test]
+    fn get_db__returns_the_wired_database_and_rejects_an_absent_one() {
+        let absent: Option<Arc<Mutex<Database>>> = None;
+        let err = match DataResolver::get_db(&absent) {
+            Ok(_) => panic!("an absent database must not resolve"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            crate::domain::fs_error::FsError::Internal("database not available".to_string())
+        );
+
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let present = Some(db.clone());
+        let resolved = DataResolver::get_db(&present).expect("wired database");
+        assert!(Arc::ptr_eq(resolved, &db));
+    }
+
+    #[test]
+    fn signature_of__empty_set_is_zero_and_key_order_does_not_matter() {
+        let empty = HashMap::new();
+        assert_eq!(DataResolver::signature_of(&empty), 0);
+
+        let mut first = HashMap::new();
+        first.insert(("a".to_string(), "one.torrent".to_string()), ());
+        first.insert(("b".to_string(), "two.torrent".to_string()), ());
+        let mut second = HashMap::new();
+        second.insert(("b".to_string(), "two.torrent".to_string()), ());
+        second.insert(("a".to_string(), "one.torrent".to_string()), ());
+        assert_eq!(
+            DataResolver::signature_of(&first),
+            DataResolver::signature_of(&second)
+        );
+        assert_ne!(DataResolver::signature_of(&first), 0);
+
+        second.remove(&("b".to_string(), "two.torrent".to_string()));
+        assert_ne!(
+            DataResolver::signature_of(&first),
+            DataResolver::signature_of(&second),
+            "removing an in-flight add must change the signature"
+        );
+    }
+
+    #[test]
+    fn pending_signature__returns_zero_for_empty_or_poisoned_lock() {
+        let empty = empty_pending();
+        assert_eq!(DataResolver::pending_signature(&empty), 0);
+
+        let poisoned = empty_pending();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the pending lock");
+        }));
+        assert!(poisoned.is_poisoned());
+        assert_eq!(
+            DataResolver::pending_signature(&poisoned),
+            0,
+            "a poisoned pending lock degrades to the steady-state signature"
+        );
+    }
 }

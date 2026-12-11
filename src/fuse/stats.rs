@@ -1959,6 +1959,64 @@ mod tests {
         assert!(text.contains("\n-- Torrents --\n"));
     }
 
+    /// C-6.1: a source-directory `.stats` covers the torrents under that
+    /// directory *and its descendants*, while a same-character-prefix sibling
+    /// (`os/linux-other`) and a root-level seed stay out.  A renderer that
+    /// queried only the exact path would miss `os/linux/desktop`; one that
+    /// matched a raw string prefix would wrongly include `os/linux-other`.
+    #[test]
+    fn directory_stats__includes_descendants_and_excludes_prefix_neighbours() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.insert_torrent("os/linux", "ubuntu", "ubuntu.torrent", 1024, "hash-u", 1)
+            .unwrap();
+        db.insert_torrent(
+            "os/linux/desktop",
+            "debian",
+            "debian.torrent",
+            2048,
+            "hash-d",
+            1,
+        )
+        .unwrap();
+        db.insert_torrent(
+            "os/linux-other",
+            "alpine",
+            "alpine.torrent",
+            4096,
+            "hash-a",
+            1,
+        )
+        .unwrap();
+        db.insert_torrent("", "rootseed", "rootseed.torrent", 8192, "hash-r", 1)
+            .unwrap();
+        let db = Some(Arc::new(Mutex::new(db)));
+
+        let stats = generate_directory_stats("os/linux", &db, &None, || None);
+        let text = String::from_utf8_lossy(&stats);
+
+        assert!(
+            text.contains("===== directory: os/linux ====="),
+            "the rendered scope must name its own path: {text}"
+        );
+        assert!(
+            text.contains("  Torrents: 2  Total Size: 3.00 KB"),
+            "the scope must count the direct torrent and its descendant: {text}"
+        );
+        assert!(text.contains("  ubuntu  "), "ubuntu is in scope: {text}");
+        assert!(
+            text.contains("  debian  "),
+            "a descendant of the scope must be counted: {text}"
+        );
+        assert!(
+            !text.contains("alpine"),
+            "a same-prefix neighbour must not leak into the scope: {text}"
+        );
+        assert!(
+            !text.contains("rootseed"),
+            "a root-level seed must not leak into the scope: {text}"
+        );
+    }
+
     #[test]
     fn test_summary_torrent_stats_falls_back_to_status_without_pieces() {
         // No piece snapshot: fall back to the same libtorrent status the
@@ -2697,6 +2755,7 @@ mod tests {
     /// that need it still answer `EIO`, so progress and status must not claim
     /// it is downloaded.
     #[test]
+    #[ignore = "creates a real libtorrent session; excluded from unit-coverage sampling"]
     fn unverified_pieces_do_not_complete_the_torrent() {
         use crate::infrastructure::config::TorrentfsConfig;
         use crate::infrastructure::download::DownloadEngine;
@@ -2770,6 +2829,217 @@ mod tests {
         assert_eq!(
             display_status(&TorrentStatus::Downloading, Some(&pieces)),
             TorrentStatus::Seeding
+        );
+    }
+
+    // ── Unit formatting helpers ──
+
+    #[test]
+    fn format_bytes__selects_unit_and_renders_two_decimals() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.00 KB");
+        assert_eq!(format_bytes(1536), "1.50 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.00 MB");
+        assert_eq!(format_bytes(1024 * 1024 + 512 * 1024), "1.50 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.00 GB");
+        assert_eq!(
+            format_bytes(1024 * 1024 * 1024 + 512 * 1024 * 1024),
+            "1.50 GB"
+        );
+    }
+
+    #[test]
+    fn format_cache_usage__renders_zero_limit_and_under_budget_percentage() {
+        assert_eq!(format_cache_usage(0, 0), "0 B / 0 B (0.0%)");
+        assert_eq!(format_cache_usage(2048, 0), "2.00 KB / 0 B (0.0%)");
+        assert_eq!(
+            format_cache_usage(512 * 1024, 1024 * 1024),
+            "512.00 KB / 1.00 MB (50.0%)"
+        );
+        assert_eq!(
+            format_cache_usage(1024 * 1024, 1024 * 1024),
+            "1.00 MB / 1.00 MB (100.0%)"
+        );
+    }
+
+    #[test]
+    fn format_cache_usage__caps_over_budget_and_reports_pending_eviction() {
+        assert_eq!(
+            format_cache_usage(3 * 1024 * 1024, 2 * 1024 * 1024),
+            "2.00 MB / 2.00 MB (100.0%, 1.00 MB pending eviction)"
+        );
+    }
+
+    #[test]
+    fn hit_rate__returns_zero_for_no_lookups_and_exact_percentages_otherwise() {
+        assert_eq!(hit_rate(0, 0), 0.0);
+        assert_eq!(hit_rate(0, 4), 0.0);
+        assert_eq!(hit_rate(1, 3), 25.0);
+        assert_eq!(hit_rate(3, 0), 100.0);
+    }
+
+    // ── Section rendering / degradation ──
+
+    #[test]
+    fn write_banner__renders_the_package_version_with_an_optional_subtitle() {
+        let version = env!("CARGO_PKG_VERSION");
+        let mut plain = String::new();
+        write_banner(&mut plain, None);
+        assert_eq!(
+            plain,
+            format!("===========================================================\n  torrentfs v{version}\n===========================================================\n\n\n")
+        );
+
+        let mut subtitled = String::new();
+        write_banner(&mut subtitled, Some("section"));
+        assert_eq!(
+            subtitled,
+            format!("===========================================================\n  torrentfs v{version} — section\n===========================================================\n\n\n")
+        );
+    }
+
+    #[test]
+    fn locked_rendering__returns_the_busy_banner_bytes() {
+        assert_eq!(
+            locked_rendering(),
+            b"  Database busy (locked)\n\n===========================================================\n"
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn write_overview__degrades_without_database_cache_or_session_stats() {
+        let mut output = String::new();
+        let no_db: Option<Arc<Mutex<Database>>> = None;
+        let no_cache = || None;
+        write_overview(
+            &mut output,
+            Duration::from_secs(0),
+            &no_db,
+            None,
+            &no_cache,
+            "127.0.0.1:6881",
+        );
+        assert!(output.starts_with("-- Overview --\n"));
+        assert!(output.contains("  Database:     (none)\n"));
+        assert!(output.contains("  Cache Dir:    (none)\n"));
+        assert!(output.contains("  Cache Usage:  0 B / 0 B (0.0%)\n"));
+        assert!(output.contains("  Listen:       (not available)\n"));
+        assert!(output.contains("  DHT Nodes:    —\n"));
+    }
+
+    #[test]
+    fn write_global_rates__renders_dashes_when_session_stats_are_absent() {
+        let mut output = String::new();
+        write_global_rates(&mut output, None);
+        assert_eq!(
+            output,
+            "\n-- Global Rates --\n  Download Rate:  —\n  Upload Rate:    —\n  Total DL:       —\n  Total UL:       —\n"
+        );
+    }
+
+    #[test]
+    fn write_global_rates__formats_session_rates_and_totals() {
+        let mut output = String::new();
+        let ss = SessionStats {
+            download_rate: 2048,
+            upload_rate: 1024,
+            total_downloaded: 1024 * 1024,
+            total_uploaded: 0,
+            dht_nodes: 7,
+            peers_connected: 1,
+            half_open_connections: 2,
+        };
+        write_global_rates(&mut output, Some(&ss));
+        assert_eq!(
+            output,
+            "\n-- Global Rates --\n  Download Rate:  2.00 KB/s\n  Upload Rate:    1.00 KB/s\n  Total DL:       1.00 MB\n  Total UL:       0 B\n"
+        );
+    }
+
+    #[test]
+    fn write_connections__renders_counts_or_dashes_when_stats_are_absent() {
+        let mut absent = String::new();
+        write_connections(&mut absent, None);
+        assert_eq!(
+            absent,
+            "\n-- Connections --\n  Connected:      —\n  Half-open:      —\n  Total Attempts: —\n"
+        );
+
+        let mut present = String::new();
+        let ss = SessionStats {
+            download_rate: 0,
+            upload_rate: 0,
+            total_downloaded: 0,
+            total_uploaded: 0,
+            dht_nodes: 0,
+            peers_connected: 3,
+            half_open_connections: 1,
+        };
+        write_connections(&mut present, Some(&ss));
+        assert_eq!(
+            present,
+            "\n-- Connections --\n  Connected:      3\n  Half-open:      1\n  Total Attempts: —\n"
+        );
+    }
+
+    #[test]
+    fn write_performance__renders_the_static_section() {
+        let mut output = String::new();
+        write_performance(&mut output);
+        assert_eq!(
+            output,
+            "\n-- Performance --\n  Tick Interval:  1000 ms\n  Memory (RSS):   —\n"
+        );
+    }
+
+    #[test]
+    fn write_observability__renders_zeroed_lines_without_metrics() {
+        let mut output = String::new();
+        write_observability(&mut output, None);
+        assert_eq!(
+            output,
+            concat!(
+                "\n-- Observability --\n",
+                "  Cache L1 (memory):   hits 0  misses 0  hit rate 0.0%  entries 0\n",
+                "  Cache L2 (disk):     hits 0  misses 0  hit rate 0.0%\n",
+                "  Cache L3 (metadata): hits 0  misses 0  hit rate 0.0%\n",
+                "  Deferred reads:      0  Pending: 0 current / 0 peak\n",
+                "  Poll hit rate:       hits 0 / checks 0 (0.0%)\n",
+                "  Download queue:      0 current / 0 peak\n",
+                "  Workers:             0 active / 0 peak\n",
+                "  Lock wait:           0 acquisitions, avg 0 µs (total 0 ms)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn write_observability__formats_counters_and_average_lock_wait() {
+        let mut output = String::new();
+        let metrics = MetricsSnapshot {
+            l1_hits: 1_234,
+            l1_misses: 1,
+            l1_entries: 7,
+            lock_acquires: 4,
+            lock_wait_nanos: 10_000_000,
+            ..MetricsSnapshot::default()
+        };
+        write_observability(&mut output, Some(&metrics));
+        assert!(output
+            .contains("  Cache L1 (memory):   hits 1,234  misses 1  hit rate 99.9%  entries 7\n"));
+        assert!(
+            output.contains("  Lock wait:           4 acquisitions, avg 2,500 µs (total 10 ms)\n")
+        );
+    }
+
+    #[test]
+    fn generate_torrent_stats__not_found_truncates_info_hash_to_ten_chars() {
+        let output = generate_torrent_stats(42, "0123456789abcdef", &None, &None, || None);
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "  Torrent not found (id=42, info_hash=0123456789...)\n\n===========================================================\n"
         );
     }
 }

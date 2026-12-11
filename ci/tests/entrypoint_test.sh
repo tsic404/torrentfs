@@ -1631,6 +1631,12 @@ run_test "wait_for_fuse_mount propagates torrentfs exit code on premature exit" 
 run_test "wait_for_fuse_mount treats clean exit without mount as failure (rc 1)" \
     'mountpoint_has_fuse() { return 1; }; kill() { return 1; }; wait() { return 0; }; rc=0; wait_for_fuse_mount 99999 /mnt 2>/dev/null || rc=$?; [ "$rc" -eq 1 ]'
 
+run_test "wait_for_fuse_mount polls the full 30s budget before failing" \
+    'mountpoint_has_fuse() { return 1; }; kill() { return 0; }; wait() { return 0; }; polls=0; sleep() { polls=$((polls + 1)); }; rc=0; wait_for_fuse_mount 99999 /mnt >/dev/null 2>&1 || rc=$?; [ "$rc" -eq 1 ] && [ "$polls" -eq 60 ]'
+
+run_test "wait_for_fuse_mount keeps diagnostics on stderr, not stdout" \
+    'mountpoint_has_fuse() { return 1; }; kill() { return 0; }; wait() { return 0; }; sleep() { :; }; out="$(wait_for_fuse_mount 99999 /mnt 2>/dev/null)"; err="$(wait_for_fuse_mount 99999 /mnt 2>&1 >/dev/null)"; [ -z "$out" ] && printf "%s" "$err" | grep -q "within 30s"'
+
 # --- should_recover_session ---
 # Only a severed session (the daemon's EXIT_SESSION_SEVERED) is recoverable, and
 # only while the recovery budget lasts. A detached mount must stay final: the

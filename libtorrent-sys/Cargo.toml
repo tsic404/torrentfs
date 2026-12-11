@@ -16,3 +16,7 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [features]
 default = []
+# Test-build-only seam: enables the private `lt_test_piece_storage_*` C ABI
+# that drives the production write/publish path without a session.  A normal
+# build never enables it, so production links do not contain those symbols.
+test-hooks = []

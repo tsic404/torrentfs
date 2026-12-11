@@ -40,6 +40,12 @@ const TORRENT_NAME: &str = "fuse-publish-recovery.bin";
 const FILENAME: &str = "fixture.torrent";
 const PIECE_COUNT: usize = 6;
 
+/// A leecher's first announce fires before the seeder registers with the
+/// tracker, and libtorrent re-announces only about 30s later (measured 30.0s
+/// against this tracker), so a 30s budget lands exactly on the cadence and
+/// loses the race instead of bounding it.
+const SEEDER_CONNECT_WAIT: Duration = Duration::from_secs(60);
+
 fn quiet_config() -> torrentfs::TorrentfsConfig {
     let mut config = local_test_config();
     config.dht.enabled = Some(false);
@@ -56,6 +62,18 @@ fn quiet_config() -> torrentfs::TorrentfsConfig {
 
 fn errno(error: FsError) -> libc::c_int {
     error.into()
+}
+
+/// Clear the process-global publish-failure registry for this torrent.
+///
+/// A failure stays recorded until a later publish succeeds (C-5.5.4), so a
+/// test that ends on a recorded failure would hand it to the next test in this
+/// binary: every case here builds the same fixture and therefore shares its
+/// info hash.  Each case starts from an empty registry instead.
+fn reset_publish_failures(info_hash_hex: &str) {
+    for piece in libtorrent_sys::fault::failed_pieces(info_hash_hex) {
+        libtorrent_sys::fault::clear_piece_publish_failed(info_hash_hex, piece);
+    }
 }
 
 fn incomplete_marker(piece: &Path) -> PathBuf {
@@ -144,6 +162,7 @@ fn fuse_read_with_recorded_publish_failure__answers_eio_then_next_read_recovers(
     let info = TorrentInfo::from_bytes(torrent_data.clone()).expect("parse torrent");
     let info_hash = info.info_hash().expect("info hash");
     let info_hash_hex = hex::encode(info_hash);
+    reset_publish_failures(&info_hash_hex);
     let piece_len = info.piece_length() as u64;
     let last_piece = PIECE_COUNT as i32 - 1;
     let last_offset = (last_piece as u64) * piece_len;
@@ -168,6 +187,9 @@ fn fuse_read_with_recorded_publish_failure__answers_eio_then_next_read_recovers(
     let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
     std::fs::create_dir_all(&piece_dir).expect("piece dir");
     let blocked = piece_dir.join(format!("{info_hash_hex}:piece:{last_piece}"));
+    // The warm prefix read may also have fetched and published the last
+    // piece; clear it so the blocked path is what the next publish meets.
+    let _ = std::fs::remove_file(&blocked);
     std::fs::create_dir_all(&blocked).expect("block the last publish path");
     let marker = incomplete_marker(&blocked);
     let cache_manager = svc
@@ -212,9 +234,10 @@ fn fuse_read_with_recorded_publish_failure__answers_eio_then_next_read_recovers(
         libc::EIO,
         "a recorded publish failure must answer the piece error, not the stale verdict"
     );
-    assert!(
-        libtorrent_sys::fault::failed_pieces(&info_hash_hex).is_empty(),
-        "answering the failure must clear its record so the next read can demand the piece again"
+    assert_eq!(
+        libtorrent_sys::fault::failed_pieces(&info_hash_hex),
+        vec![last_piece],
+        "the failure record must stay until a later publish succeeds"
     );
 
     // Restore the publish path and bring the seeder up: the next read on the
@@ -249,6 +272,7 @@ fn fuse_read_with_recorded_publish_failure__answers_eio_then_next_read_recovers(
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    wait_for_republish(&mut svc, file_ino, last_offset, piece_len as u32, &blocked);
     let bytes = fuse_read(&mut svc, file_ino, last_offset, piece_len as u32)
         .expect("the same-mount retry must serve the piece");
     assert_eq!(
@@ -287,6 +311,42 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// Wait for the failure answer's retry demand to produce a successful publish.
+///
+/// A read is what re-demands the piece (C-5.5.5), so the wait issues one per
+/// poll instead of sleeping on a background timer that no read drives.  Each
+/// read is bounded by the engine's own read budget plus the caller backstop,
+/// so the loop checks its deadline before starting a read and fails if one
+/// read outlives that budget instead of hanging until the CI cap.
+fn wait_for_republish(svc: &mut FsService, ino: u64, offset: u64, size: u32, piece_path: &Path) {
+    let read_budget = Duration::from_secs(
+        svc.download_service
+            .as_ref()
+            .expect("the service must own a download engine")
+            .read_wait_budget_secs()
+            .saturating_add(5),
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if piece_path.is_file() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the failure answer never led to a successful publish"
+        );
+        let started = Instant::now();
+        let _ = fuse_read(svc, ino, offset, size);
+        assert!(
+            started.elapsed() < read_budget,
+            "a read of the failed range blocked for {:?}, past the engine's \
+             {read_budget:?} budget",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[allow(non_snake_case)]
 #[test]
 fn fuse_read_with_a_paused_handle__rebuilds_the_swarm_and_serves_the_piece() {
@@ -297,6 +357,7 @@ fn fuse_read_with_a_paused_handle__rebuilds_the_swarm_and_serves_the_piece() {
     let info = TorrentInfo::from_bytes(torrent_data.clone()).expect("parse torrent");
     let info_hash = info.info_hash().expect("info hash");
     let info_hash_hex = hex::encode(info_hash);
+    reset_publish_failures(&info_hash_hex);
     let piece_len = info.piece_length() as u64;
     let last_piece = PIECE_COUNT as i32 - 1;
     let last_offset = (last_piece as u64) * piece_len;
@@ -340,7 +401,7 @@ fn fuse_read_with_a_paused_handle__rebuilds_the_swarm_and_serves_the_piece() {
         "the seeder never registered with the tracker"
     );
     assert!(
-        wait_until(Duration::from_secs(30), || download
+        wait_until(SEEDER_CONNECT_WAIT, || download
             .try_query_torrent_status(&info_hash_hex)
             .is_some_and(|s| s.num_peers > 0 || s.num_seeds > 0)),
         "the daemon never connected to the seeder"
@@ -397,12 +458,21 @@ fn fuse_read_after_a_real_publish_failure__retries_and_publishes_on_the_same_mou
     let info = TorrentInfo::from_bytes(torrent_data.clone()).expect("parse torrent");
     let info_hash = info.info_hash().expect("info hash");
     let info_hash_hex = hex::encode(info_hash);
+    reset_publish_failures(&info_hash_hex);
     let piece_len = info.piece_length() as u64;
     let last_piece = PIECE_COUNT as i32 - 1;
     let last_offset = (last_piece as u64) * piece_len;
     let config = quiet_config();
 
     let cache = tempfile::TempDir::new().expect("cache root");
+    // TC-cache-09 fixture: the failed piece's final path is blocked before
+    // anything is downloaded, so the first read publishes every prefix piece
+    // while that piece's publish fails.
+    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
+    std::fs::create_dir_all(&piece_dir).expect("piece dir");
+    let blocked = piece_dir.join(format!("{info_hash_hex}:piece:{last_piece}"));
+    let _ = std::fs::remove_file(&blocked);
+    std::fs::create_dir_all(&blocked).expect("block the last publish path");
     let mut svc = FsService::new_with_db_and_cache(
         Database::open_in_memory().expect("in-memory db"),
         cache.path().to_path_buf(),
@@ -438,32 +508,54 @@ fn fuse_read_after_a_real_publish_failure__retries_and_publishes_on_the_same_mou
         "the seeder never registered with the tracker"
     );
     assert!(
-        wait_until(Duration::from_secs(30), || download
+        wait_until(SEEDER_CONNECT_WAIT, || download
             .try_query_torrent_status(&info_hash_hex)
             .is_some_and(|s| s.num_peers > 0 || s.num_seeds > 0)),
         "the daemon never connected to the seeder"
     );
 
-    // Break the last piece's publish path while the swarm is up, then read
-    // the whole file through the FUSE entry: the download requests the last
-    // piece ahead of the read, so its publish failure lands while the read is
-    // still being served — the swarm is detached before the answer, and the
-    // failure must answer EIO instead of a silent short read.
-    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
-    std::fs::create_dir_all(&piece_dir).expect("piece dir");
-    let blocked = piece_dir.join(format!("{info_hash_hex}:piece:{last_piece}"));
-    std::fs::create_dir_all(&blocked).expect("block the last publish path");
+    // TC-cache-09: publish the prefix with its own retried read first.  A read
+    // that reaches the failed piece answers the prefix published so far
+    // (C-5.5.7), so the crossing assertion needs that prefix already on disk.
+    let prefix_deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        match fuse_read(&mut svc, file_ino, 0, last_offset as u32) {
+            Ok(bytes) if bytes.len() == last_offset as usize => break,
+            _ if Instant::now() < prefix_deadline => {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            other => panic!("the prefix never published: {other:?}"),
+        }
+    }
+
     let whole = (PIECE_COUNT as u64 * piece_len) as u32;
-    let error = fuse_read(&mut svc, file_ino, 0, whole)
-        .expect_err("a read needing the failed piece must not be served");
+    // The crossing read hands over the contiguous published prefix exactly.
+    let prefix = fuse_read(&mut svc, file_ino, 0, whole)
+        .expect("a read that starts in the published prefix keeps serving it");
+    assert_eq!(
+        prefix,
+        &content[..last_offset as usize],
+        "the crossing read must carry exactly the published prefix"
+    );
+    // The failure handling has to finish first (the engine records the failed
+    // publish and drops the piece's availability); then one read inside the
+    // piece must answer the piece error exactly.
+    assert!(
+        wait_until(Duration::from_secs(240), || {
+            !libtorrent_sys::fault::failed_pieces(&info_hash_hex).is_empty()
+        }),
+        "the failed publication was never recorded"
+    );
+    let error = fuse_read(&mut svc, file_ino, last_offset, piece_len as u32)
+        .expect_err("a read starting inside the failed piece cannot be served");
     assert_eq!(
         errno(error),
         libc::EIO,
-        "the read that meets the failure must answer EIO"
+        "a read that starts inside the failed piece must answer EIO"
     );
     assert!(
-        libtorrent_sys::fault::failed_pieces(&info_hash_hex).is_empty(),
-        "answering the failure must clear its record"
+        !libtorrent_sys::fault::failed_pieces(&info_hash_hex).is_empty(),
+        "the failure record must stay until a later publish succeeds"
     );
 
     // The failed write's pause detaches the swarm and arms every peer's
@@ -486,9 +578,10 @@ fn fuse_read_after_a_real_publish_failure__retries_and_publishes_on_the_same_mou
         .resume_torrent_for_test(&info_hash_hex)
         .expect("clear the paused flag without a rebuild");
 
-    // Restore the publish path and re-read once on the same mount: the retry
-    // must publish the piece and serve it, with no caller-level retry loop.
+    // Restore the publish path and wait for the retry publish the failure
+    // answer re-demanded (C-5.5.5), then read once on the same mount.
     std::fs::remove_dir_all(&blocked).expect("unblock the publish path");
+    wait_for_republish(&mut svc, file_ino, last_offset, piece_len as u32, &blocked);
     let bytes = fuse_read(&mut svc, file_ino, 0, whole)
         .expect("the same-mount retry must publish and serve the piece");
     assert_eq!(
@@ -524,12 +617,21 @@ fn fuse_read_of_a_piece_published_with_a_stale_failure_record__clears_it_and_ser
     let info = TorrentInfo::from_bytes(torrent_data.clone()).expect("parse torrent");
     let info_hash = info.info_hash().expect("info hash");
     let info_hash_hex = hex::encode(info_hash);
+    reset_publish_failures(&info_hash_hex);
     let piece_len = info.piece_length() as u64;
     let last_piece = PIECE_COUNT as i32 - 1;
     let last_offset = (last_piece as u64) * piece_len;
     let config = quiet_config();
 
     let cache = tempfile::TempDir::new().expect("cache root");
+    // TC-cache-09 fixture: the failed piece's final path is blocked before
+    // anything is downloaded, so the prefix read publishes every prefix piece
+    // while that piece's publish fails.  The failed publish also leaves the
+    // piece's cache registration incomplete, the state staged below.
+    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
+    let published = piece_dir.join(format!("{info_hash_hex}:piece:{last_piece}"));
+    let _ = std::fs::remove_file(&published);
+    std::fs::create_dir_all(&published).expect("block the final piece path");
     let mut svc = FsService::new_with_db_and_cache(
         Database::open_in_memory().expect("in-memory db"),
         cache.path().to_path_buf(),
@@ -560,20 +662,30 @@ fn fuse_read_of_a_piece_published_with_a_stale_failure_record__clears_it_and_ser
     );
     seed_handle.force_reannounce();
     assert!(
-        wait_until(Duration::from_secs(30), || download
+        wait_until(SEEDER_CONNECT_WAIT, || download
             .try_query_torrent_status(&info_hash_hex)
             .is_some_and(|s| s.num_peers > 0 || s.num_seeds > 0)),
         "the daemon never connected to the seeder"
     );
 
-    // Drive a real publish failure for the last piece.
-    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
-    let published = piece_dir.join(format!("{info_hash_hex}:piece:{last_piece}"));
-    std::fs::create_dir_all(&published).expect("block the final piece path");
     let whole = content.len() as u32;
-    let error = fuse_read(&mut svc, file_ino, 0, whole)
-        .expect_err("the blocked publish must answer the piece error");
-    assert_eq!(errno(error), libc::EIO);
+
+    // TC-cache-09: publish the prefix with its own retried read first; a read
+    // that reaches the failed piece answers the prefix published so far
+    // (C-5.5.7), so the crossing assertion needs that prefix already on disk.
+    let prefix_deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        match fuse_read(&mut svc, file_ino, 0, last_offset as u32) {
+            Ok(bytes) if bytes.len() == last_offset as usize => break,
+            _ if Instant::now() < prefix_deadline => {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            other => panic!("the prefix never published: {other:?}"),
+        }
+    }
+    let prefix = fuse_read(&mut svc, file_ino, 0, whole)
+        .expect("a read that starts in the published prefix keeps serving it");
+    assert_eq!(prefix, &content[..last_offset as usize]);
     std::fs::remove_dir(&published).expect("unblock the final piece path");
 
     // The piece is now published outside the read that would have registered
@@ -639,10 +751,20 @@ fn fuse_read_after_a_late_seeder_and_a_blocked_publish__serves_on_the_same_mount
     let info = TorrentInfo::from_bytes(torrent_data.clone()).expect("parse torrent");
     let info_hash = info.info_hash().expect("info hash");
     let info_hash_hex = hex::encode(info_hash);
+    reset_publish_failures(&info_hash_hex);
     let last_piece = PIECE_COUNT as i32 - 1;
+    let piece_len = info.piece_length() as u64;
+    let last_offset = (last_piece as u64) * piece_len;
     let config = quiet_config();
 
     let cache = tempfile::TempDir::new().expect("cache root");
+    // TC-cache-09 fixture: the failed piece's final path is blocked before
+    // anything is downloaded, so the prefix read publishes every prefix piece
+    // while that piece's publish fails.
+    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
+    let published = piece_dir.join(format!("{info_hash_hex}:piece:{last_piece}"));
+    let _ = std::fs::remove_file(&published);
+    std::fs::create_dir_all(&published).expect("block the final piece path");
     let mut svc = FsService::new_with_db_and_cache(
         Database::open_in_memory().expect("in-memory db"),
         cache.path().to_path_buf(),
@@ -660,9 +782,6 @@ fn fuse_read_after_a_late_seeder_and_a_blocked_publish__serves_on_the_same_mount
         .clone()
         .expect("the service must own a download engine");
 
-    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
-    let published = piece_dir.join(format!("{info_hash_hex}:piece:{last_piece}"));
-    std::fs::create_dir_all(&published).expect("block the final piece path");
     let whole = content.len() as u32;
 
     // First window: no seeder yet.
@@ -690,13 +809,23 @@ fn fuse_read_after_a_late_seeder_and_a_blocked_publish__serves_on_the_same_mount
             >= 2),
         "the late seeder never registered with the tracker"
     );
-    let error = fuse_read(&mut svc, file_ino, 0, whole)
-        .expect_err("the blocked publish must answer the piece error");
-    assert_eq!(errno(error), libc::EIO);
+    let prefix = fuse_read(&mut svc, file_ino, 0, whole)
+        .expect("a read that starts in the published prefix keeps serving it");
+    assert!(
+        content.starts_with(&prefix) && prefix.len() < content.len(),
+        "the crossing read must carry exactly the contiguous published prefix"
+    );
 
-    // The block is removed; a later read on the same mount must publish the
-    // piece and serve it.
+    // The block is removed; the failure answer re-demanded the piece, so wait
+    // for that publish and then read the whole file on the same mount.
     std::fs::remove_dir(&published).expect("unblock the final piece path");
+    wait_for_republish(
+        &mut svc,
+        file_ino,
+        last_offset,
+        piece_len as u32,
+        &published,
+    );
     let bytes = fuse_read(&mut svc, file_ino, 0, whole)
         .expect("a read after the block is removed must serve the whole file");
     assert_eq!(bytes, content);

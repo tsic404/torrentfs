@@ -99,3 +99,44 @@ impl EnumValidator {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_validator__accepts_legal_and_rejects_out_of_domain() {
+        assert!(EnumValidator::suggest_mode(Some(0)).is_none());
+        assert!(EnumValidator::suggest_mode(Some(1)).is_none());
+        assert_eq!(
+            EnumValidator::suggest_mode(Some(2))
+                .expect("out-of-range")
+                .field,
+            "algorithms.suggest_mode"
+        );
+
+        assert!(EnumValidator::choking_algorithm(Some(0)).is_none());
+        assert!(EnumValidator::choking_algorithm(Some(2)).is_none());
+        assert!(EnumValidator::choking_algorithm(Some(3)).is_none());
+        assert!(EnumValidator::choking_algorithm(Some(1)).is_some());
+
+        assert!(EnumValidator::seed_choking_algorithm(Some(0)).is_none());
+        assert!(EnumValidator::seed_choking_algorithm(Some(1)).is_none());
+        assert!(EnumValidator::seed_choking_algorithm(Some(2)).is_none());
+        assert!(EnumValidator::seed_choking_algorithm(Some(3)).is_some());
+
+        assert!(EnumValidator::mixed_mode_algorithm(Some(0)).is_none());
+        assert!(EnumValidator::mixed_mode_algorithm(Some(1)).is_none());
+        assert!(EnumValidator::mixed_mode_algorithm(Some(2)).is_some());
+
+        assert!(EnumValidator::encryption_policy(Some(0)).is_none());
+        assert!(EnumValidator::encryption_policy(Some(2)).is_none());
+        assert!(EnumValidator::encryption_policy(Some(3)).is_some());
+
+        assert!(EnumValidator::allowed_encryption_level(Some(1)).is_none());
+        assert!(EnumValidator::allowed_encryption_level(Some(3)).is_none());
+        assert!(EnumValidator::allowed_encryption_level(Some(4)).is_some());
+
+        assert!(EnumValidator::suggest_mode(None).is_none());
+    }
+}
