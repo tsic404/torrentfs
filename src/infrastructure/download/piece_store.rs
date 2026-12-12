@@ -883,4 +883,50 @@ mod tests {
 
         Ok(())
     }
+
+    /// C-5.5.4 / AC-37 (data plane): a piece whose publication did not finish
+    /// is not a cache hit, while the published prefix before it stays
+    /// readable.  The engine must answer the failed piece with `EIO` and clip
+    /// the read to this prefix, never splice the partial piece in.
+    #[test]
+    fn published_prefix__stays_readable_when_the_next_piece_failed() -> TorrentResult<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let cache = Arc::new(Mutex::new(CacheManager::new(temp_dir.path(), 1024 * 1024)?));
+        let store = PieceStore::new(cache);
+
+        let info_hash = "5d41402abc4b2a76b9719d911017c592a1b2c3d4";
+        let published = vec![0x11u8; 4096];
+        let failed = vec![0x22u8; 1024];
+        for (index, data) in [(0, &published), (1, &failed)] {
+            let key = PieceStore::piece_key(info_hash, index);
+            let path = {
+                let cache = store.cache_manager();
+                let c = cache.lock().map_err(|_| PieceStore::poisoned())?;
+                c.ensure_piece_dir(&key)?
+            };
+            std::fs::write(&path, data)?;
+        }
+        store.register_piece(info_hash, 0, 4096)?;
+        store.register_incomplete_piece(info_hash, 1)?;
+
+        assert!(
+            store.is_piece_complete(info_hash, 0),
+            "the published prefix piece must remain a cache hit"
+        );
+        assert!(
+            !store.is_piece_complete(info_hash, 1),
+            "a piece whose publish failed must not be reported complete"
+        );
+        assert_eq!(
+            store.read_piece_range(&PieceStore::piece_key(info_hash, 0), 0, 4096)?,
+            published,
+            "the published prefix must be served byte for byte"
+        );
+        let partial = store.read_piece(&PieceStore::piece_key(info_hash, 1))?;
+        assert!(
+            partial.len() < 4096,
+            "the failed piece is short and must not be served as a full piece"
+        );
+        Ok(())
+    }
 }

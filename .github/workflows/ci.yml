@@ -181,6 +181,60 @@ jobs:
       - name: Run seeder example tests
         run: cargo test --locked --example torrentfs-selfseed-env --example torrentfs-mffs-seeder
 
+      - name: Run real-session regressions (no coverage)
+        # The coverage gate samples only isolated unit tests.  Cases that
+        # create a real libtorrent session are `#[ignore]`d for that sample and
+        # run here instead.  `--lib --bins` restricts the lane to the unit
+        # targets; `--workspace` would also select the tracker integration
+        # target, whose ignored tests are not the regressions this lane owns.
+        run: cargo test --locked --lib --bins --no-fail-fast -- --ignored
+
+  coverage:
+    name: Coverage (src lines >= 80%)
+    runs-on: ubuntu-24.04
+    container: debian:sid-slim
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install system dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            g++ \
+            libssl-dev \
+            curl \
+            ca-certificates \
+            python3
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with:
+          # Same pinned release as the test job so coverage and tests measure
+          # the same code; llvm-tools provides the profiler runtime.
+          toolchain: 1.99.1
+          components: llvm-tools-preview
+
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/libtorrent-sys-cache
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-sid21-coverage-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci.yml', 'libtorrent-sys/src/defines.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-sid21-coverage-
+
+      - name: Install cargo-llvm-cov
+        # Pinned: a new release must be a reviewed change, like the toolchain.
+        run: cargo install cargo-llvm-cov --locked --version 0.9.4
+
+      - name: Check src line coverage
+        # The same script is the local command; it fails the job when the
+        # measured line coverage is below 80% or a unit test fails.
+        run: ./ci/coverage_gate.sh
+
   entrypoint-test:
     name: Entrypoint Shell Tests
     runs-on: ubuntu-24.04

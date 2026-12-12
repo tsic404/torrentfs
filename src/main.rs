@@ -1593,4 +1593,34 @@ mod tests {
             .expect_err("--log-level must reject an unknown level");
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
     }
+
+    #[test]
+    fn resolve_log_level__explicit_cli_level_wins() {
+        use tracing::Level;
+        assert_eq!(resolve_log_level(Some(LogLevelArg::Debug)), Level::DEBUG);
+        assert_eq!(resolve_log_level(Some(LogLevelArg::Trace)), Level::TRACE);
+        assert_eq!(resolve_log_level(Some(LogLevelArg::Error)), Level::ERROR);
+    }
+
+    /// `--log-file` opens in append mode and creates the parent directory, so a
+    /// mounted-but-empty log directory still works on first run.
+    #[test]
+    fn open_log_file__appends_and_creates_parent_directories() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let path = dir.path().join("logs/daemon.log");
+        std::fs::write(&path, b"first\n").unwrap();
+        let mut file = open_log_file(&path).expect("open existing log");
+        file.write_all(b"second\n").unwrap();
+        file.flush().unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
+
+        let nested = dir.path().join("nested/a/b.log");
+        let mut file = open_log_file(&nested).expect("open nested log");
+        file.write_all(b"x").unwrap();
+        file.flush().unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), b"x");
+    }
 }

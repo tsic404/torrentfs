@@ -1027,6 +1027,7 @@ mod tests {
     /// assertion: torrent B's tracker URL must NOT appear in the handle's
     /// tracker list — private torrents are isolated from cross-site merge.
     #[test]
+    #[ignore = "creates a real libtorrent session; run in the non-coverage runtime lane"]
     fn test_pt_isolation_private_torrent_skips_merge() {
         let temp_dir = TempDir::new().unwrap();
         let cache_dir = temp_dir.path().join("cache");
@@ -1189,6 +1190,7 @@ mod tests {
     /// assertion: torrent B's tracker URL MUST appear in the handle's
     /// tracker list — public torrents are merge-eligible.
     #[test]
+    #[ignore = "creates a real libtorrent session; run in the non-coverage runtime lane"]
     fn test_pt_isolation_public_torrent_merges_trackers() {
         let temp_dir = TempDir::new().unwrap();
         let cache_dir = temp_dir.path().join("cache");

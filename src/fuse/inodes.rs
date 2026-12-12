@@ -712,4 +712,83 @@ mod tests {
         assert_eq!(InodeManager::stats_ino_to_dir_ino(ROOT_INO), None);
         assert_eq!(InodeManager::stats_ino_to_dir_ino(0), None);
     }
+
+    // ── Band arithmetic ──
+
+    #[test]
+    fn is_data_ino__excludes_non_data_and_stats_inodes() {
+        assert!(InodeManager::is_data_ino(DATA_TORRENT_INO_BASE));
+        assert!(InodeManager::is_data_ino(DATA_FILE_INO_BASE + MAX_DATA_ROWS - 1));
+        assert!(!InodeManager::is_data_ino(DATA_TORRENT_INO_BASE - 1));
+        assert!(!InodeManager::is_data_ino(DATA_INO));
+        assert!(!InodeManager::is_data_ino(ROOT_INO));
+        assert!(!InodeManager::is_data_ino(InodeManager::make_stats_ino(DATA_INO)));
+        assert!(!InodeManager::is_data_ino(INVALID_INO));
+    }
+
+    #[test]
+    fn is_data_namespace__includes_the_data_root_only() {
+        assert!(InodeManager::is_data_namespace(DATA_INO));
+        assert!(InodeManager::is_data_namespace(DATA_TORRENT_INO_BASE));
+        assert!(!InodeManager::is_data_namespace(ROOT_INO));
+        assert!(!InodeManager::is_data_namespace(METADATA_INO));
+        assert!(!InodeManager::is_data_namespace(STATS_INO));
+        assert!(!InodeManager::is_data_namespace(InodeManager::make_stats_ino(
+            DATA_INO
+        )));
+        assert!(!InodeManager::is_data_namespace(INVALID_INO));
+    }
+
+    #[test]
+    fn hash_derived_inodes__are_stable_and_stay_inside_their_own_band() {
+        let source = InodeManager::make_source_path_dir_ino("library/collection");
+        let root = InodeManager::make_pending_torrent_ino("library", "seed.torrent");
+        let dir = InodeManager::make_pending_torrent_dir_ino("library", "seed.torrent", "sub");
+        let file =
+            InodeManager::make_pending_torrent_file_ino("library", "seed.torrent", "sub/f.bin");
+
+        assert!((SOURCE_PATH_DIR_INO_BASE..SOURCE_PATH_DIR_INO_BASE + HASH_INO_SLOTS)
+            .contains(&source));
+        assert!((PENDING_TORRENT_INO_BASE..PENDING_TORRENT_INO_BASE + HASH_INO_SLOTS).contains(&root));
+        assert!((PENDING_TORRENT_DIR_INO_BASE..PENDING_TORRENT_DIR_INO_BASE + HASH_INO_SLOTS)
+            .contains(&dir));
+        assert!((PENDING_TORRENT_FILE_INO_BASE..PENDING_TORRENT_FILE_INO_BASE + HASH_INO_SLOTS)
+            .contains(&file));
+
+        assert_eq!(
+            source,
+            InodeManager::make_source_path_dir_ino("library/collection"),
+            "the same path must derive the same inode"
+        );
+        assert!(InodeManager::is_data_ino(source));
+        assert!(!InodeManager::is_stats_ino(root));
+        assert!(!InodeManager::is_stats_ino(dir));
+        assert!(!InodeManager::is_stats_ino(file));
+    }
+
+    #[test]
+    fn stats_inodes__cover_the_whole_data_span_and_round_trip_at_both_edges() {
+        let highest_data = PENDING_TORRENT_FILE_INO_BASE + HASH_INO_SLOTS - 1;
+        let stats = InodeManager::make_stats_ino(highest_data);
+        assert_eq!(stats, STATS_INO_OFFSET + highest_data);
+        assert!(InodeManager::is_stats_ino(stats));
+        assert_eq!(
+            InodeManager::stats_ino_to_dir_ino(stats),
+            Some(highest_data)
+        );
+
+        assert_eq!(InodeManager::stats_ino_to_dir_ino(STATS_INO_OFFSET), Some(0));
+        assert_eq!(
+            InodeManager::stats_ino_to_dir_ino(STATS_INO_OFFSET + STATS_INO_SPAN - 1),
+            Some(STATS_INO_SPAN - 1)
+        );
+        assert_eq!(
+            InodeManager::stats_ino_to_dir_ino(STATS_INO_OFFSET + STATS_INO_SPAN),
+            None
+        );
+        assert_eq!(
+            InodeManager::stats_ino_to_dir_ino(STATS_INO_OFFSET - 1),
+            None
+        );
+    }
 }

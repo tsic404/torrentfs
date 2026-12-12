@@ -553,6 +553,13 @@ fn compile_wrapper(manifest_dir: &Path, libtorrent_src: &Path, boost_headers: &P
         .include(boost_headers)
         .file(manifest_dir.join("wrapper/libtorrent_wrapper.cpp"));
     apply_defines(&mut build, SHARED_DEFINES);
+    // The publish-failure test seam is private and compiled only for the
+    // test build: `torrentfs`'s dev-dependency enables the `test-hooks`
+    // feature, and the wrapper's `lt_test_piece_storage_*` definitions are
+    // behind this define. A normal build never enables it.
+    if std::env::var_os("CARGO_FEATURE_TEST_HOOKS").is_some() {
+        build.define("TORRENTFS_TEST_HOOKS", None);
+    }
     // The C++ stdlib links statically into the final binary (ADR-002: 动态依赖
     // 面只减不增). The link directive goes out through this crate's `links`
     // native-lib declaration, so it reaches only the final link, never the
