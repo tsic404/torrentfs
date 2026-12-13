@@ -3971,6 +3971,228 @@ mod tests {
         assert!(svc.inode_mgr.inodes.contains_key(&STATS_INO));
     }
 
+    /// C-2.1: the mounted root exposes exactly the two parent entries plus the
+    /// three namespaces, and each namespace keeps its documented kind/mode:
+    /// the writable `metadata/` tree, the read-only `data/` tree, and the
+    /// `0444` regular `.stats` file.
+    #[test]
+    fn mount_root__lists_metadata_data_and_stats_only() {
+        let mut svc = bare_service();
+        let entries = svc.readdir(ROOT_INO, 0).expect("readdir root");
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![".", "..", "metadata", "data", ".stats"],
+            "the root must not expose entries beyond the two parents and the namespaces"
+        );
+
+        for (name, kind, perm) in [
+            ("metadata", FileKind::Directory, 0o755),
+            ("data", FileKind::Directory, 0o555),
+            (".stats", FileKind::RegularFile, 0o444),
+        ] {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("root is missing {name}"));
+            assert_eq!(entry.kind, kind, "{name} has the wrong kind");
+            let attr = svc.getattr(entry.ino).expect("getattr root entry");
+            assert_eq!(attr.perm, perm, "{name} has the wrong mode");
+        }
+    }
+
+    /// C-6.1 / AC-44: `.stats` must not appear anywhere it is not defined —
+    /// not in a nested `metadata/` directory and not inside a multi-file
+    /// torrent's internal directory.  The root and the torrent root keep their
+    /// `.stats` as the positive control, so a handler that rejects every
+    /// `.stats` lookup cannot pass.
+    #[test]
+    fn stats__absent_from_nested_metadata_and_torrent_subdirectories() {
+        let mut svc = service_with_db();
+        let deep = svc
+            .mkdir(METADATA_INO, "deep")
+            .expect("mkdir metadata/deep")
+            .ino;
+        let deep_entry = svc
+            .lookup(METADATA_INO, "deep")
+            .expect("lookup metadata/deep")
+            .expect("metadata/deep must exist");
+        assert_eq!(deep_entry.ino, deep);
+
+        let files = vec![
+            FileEntry {
+                path: "seed/a.bin".to_string(),
+                size: 1,
+            },
+            FileEntry {
+                path: "seed/sub/b.bin".to_string(),
+                size: 1,
+            },
+        ];
+        {
+            let mut db = svc.db.as_ref().expect("db").lock().expect("db lock");
+            db.insert_torrent_with_files(
+                "",
+                "seed",
+                "seed.torrent",
+                2,
+                "hash-stats-nested",
+                2,
+                &files,
+            )
+            .expect("insert multi-file torrent");
+        }
+        let root = svc
+            .lookup(DATA_INO, "seed.torrent")
+            .expect("lookup torrent root")
+            .expect("the torrent must project");
+        let root_names = readdir_names(&mut svc, root.ino);
+        assert!(
+            root_names.iter().any(|name| name == "seed"),
+            "the multi-file torrent must list its info.name root: {root_names:?}"
+        );
+        let seed_dir = svc
+            .lookup(root.ino, "seed")
+            .expect("lookup info.name root")
+            .expect("the multi-file torrent must project its info.name root");
+        let sub = svc
+            .lookup(seed_dir.ino, "sub")
+            .expect("lookup torrent subdirectory")
+            .expect("the multi-file torrent must project its subdirectory");
+
+        for (label, parent) in [("data/", DATA_INO), ("data/seed.torrent/", root.ino)] {
+            assert!(
+                svc.lookup(parent, ".stats")
+                    .expect("lookup allowed .stats")
+                    .is_some(),
+                "{label} must expose its own .stats"
+            );
+        }
+        for (label, parent) in [
+            ("metadata/", METADATA_INO),
+            ("metadata/deep/", deep),
+            ("data/seed.torrent/seed/", seed_dir.ino),
+            ("data/seed.torrent/seed/sub/", sub.ino),
+        ] {
+            let names = readdir_names(&mut svc, parent);
+            assert!(
+                !names.iter().any(|name| name == ".stats"),
+                "{label} must not list .stats: {names:?}"
+            );
+            assert!(
+                svc.lookup(parent, ".stats")
+                    .expect("lookup forbidden .stats")
+                    .is_none(),
+                "{label} must not resolve .stats"
+            );
+        }
+    }
+
+    /// C-4.1 / AC-11: head, middle and tail reads return exactly the requested
+    /// bytes, and a range that runs past EOF is clipped to the file size.  The
+    /// L1 entries are keyed by the exact `(offset, length)` the handler passes
+    /// down, so an off-by-one in clipping or assembly cannot pass.
+    #[test]
+    fn data_read__returns_exact_bytes_for_head_middle_and_clipped_tail() {
+        let mut svc = bare_service();
+        let ino = DATA_FILE_INO_BASE + 7;
+        let content: Vec<u8> = (0..10).collect();
+        svc.inode_mgr.data_inodes.insert(
+            ino,
+            DataInode::TorrentFile {
+                torrent_id: 1,
+                file_id: 7,
+                name: "known.bin".to_string(),
+                size: content.len() as i64,
+                torrent_source_path: String::new(),
+                torrent_filename: String::new(),
+            },
+        );
+        svc.read_identities.insert(ino, test_identity(0, 1));
+        {
+            let mut cache = svc.torrent_data_cache.lock().unwrap();
+            cache.insert("7:0:4".to_string(), content[0..4].to_vec());
+            cache.insert("7:4:4".to_string(), content[4..8].to_vec());
+            cache.insert("7:8:2".to_string(), content[8..10].to_vec());
+            cache.insert("7:6:4".to_string(), content[6..10].to_vec());
+        }
+
+        for (offset, size, expected) in [
+            (0i64, 4u32, &content[0..4]),
+            (4, 4, &content[4..8]),
+            (8, 4, &content[8..10]),
+            (6, 8, &content[6..10]),
+        ] {
+            let outcome = svc.read(ino, offset, size).expect("read known range");
+            let ReadOutcome::Ready(bytes) = outcome else {
+                panic!("offset {offset} size {size} must be served from cache");
+            };
+            assert_eq!(
+                bytes, expected,
+                "offset {offset} size {size} returned the wrong bytes or length"
+            );
+        }
+    }
+
+    /// C-2.2 / C-3.3.1: the namespace guard runs before the source-existence
+    /// check, so a rename inside `data/` is still `EROFS` when the source is
+    /// missing — never `ENOENT`.
+    #[test]
+    fn data_namespace_rename__missing_source_still_returns_erofs() {
+        let mut svc = bare_service();
+        let err = svc
+            .rename(DATA_INO, "missing.torrent", DATA_INO, "moved.torrent")
+            .expect_err("a rename inside data/ must be rejected");
+        assert_eq!(err, FsError::ReadOnlyFileSystem);
+    }
+
+    /// C-3.1 / AC-13: a persisted single-file torrent projects a `0555`
+    /// directory named after the full `.torrent` filename, and its `0444`
+    /// child reports the size declared by the metadata — not the download
+    /// progress.
+    #[test]
+    fn persisted_projection__carries_declared_mode_and_size() {
+        let mut svc = service_with_db();
+        let declared_size = 4096i64;
+        {
+            let mut db = svc.db.as_ref().expect("db").lock().expect("db lock");
+            let files = vec![FileEntry {
+                path: "seed.bin".to_string(),
+                size: declared_size,
+            }];
+            db.insert_torrent_with_files(
+                "",
+                "seed",
+                "seed.torrent",
+                declared_size,
+                "hash-projection-mode",
+                1,
+                &files,
+            )
+            .expect("insert torrent with files");
+        }
+
+        let root = svc
+            .lookup(DATA_INO, "seed.torrent")
+            .expect("lookup projected root")
+            .expect("a persisted torrent must project");
+        let root_attr = svc.getattr(root.ino).expect("getattr projected root");
+        assert_eq!(root_attr.kind, FileKind::Directory);
+        assert_eq!(root_attr.perm, 0o555);
+
+        let file = svc
+            .lookup(root.ino, "seed.bin")
+            .expect("lookup projected file")
+            .expect("the projected root must list its file");
+        let file_attr = svc.getattr(file.ino).expect("getattr projected file");
+        assert_eq!(file_attr.kind, FileKind::RegularFile);
+        assert_eq!(file_attr.perm, 0o444);
+        assert_eq!(
+            file_attr.size, declared_size as u64,
+            "the projected size must come from the metadata, not the cache"
+        );
+    }
+
     /// Helper: create an empty writable `.torrent` inode via the public
     /// `create()` path (not direct `inodes` manipulation) and return its
     /// ino. Using the real path keeps the test honest about the
@@ -6319,6 +6541,7 @@ mod tests {
     /// must survive the sweep; A's older read must settle with `EIO` exactly
     /// once.
     #[test]
+    #[ignore = "creates a real libtorrent session; excluded from unit-coverage sampling"]
     fn read_of_db_landed_content_survives_publish_and_old_read_settles_once() {
         use std::sync::atomic::Ordering;
 
@@ -6532,6 +6755,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "creates a real libtorrent session; excluded from unit-coverage sampling"]
     fn stale_inode_pending_read_keeps_its_own_content() {
         let (mut svc, _cache_dir, source_a, file_a, identity, a_hash) = stale_identity_fixture();
 
@@ -6572,6 +6796,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "creates a real libtorrent session; excluded from unit-coverage sampling"]
     fn stale_inode_ready_arm_resolves_metadata_by_content() {
         let (mut svc, _cache_dir, source_a, file_a, identity, a_hash) = stale_identity_fixture();
 
@@ -6615,6 +6840,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "creates a real libtorrent session; excluded from unit-coverage sampling"]
     fn stale_inode_read_fails_when_its_content_is_gone() {
         let (mut svc, _cache_dir) = service_with_download();
         let bytes_a = minimal_torrent_bytes();
@@ -8672,5 +8898,149 @@ mod tests {
             "only the surviving source buffer remains"
         );
         assert!(svc.buffered_torrents.contains_key(&source_ino));
+    }
+
+    /// C-2.1 / C-6.1: `getattr` gives each namespace its documented kind and
+    /// mode, sizes the virtual stats from its rendered content, and rejects an
+    /// unknown inode.
+    #[test]
+    fn getattr__classifies_each_namespace_and_rejects_unknown_inodes() {
+        let mut svc = bare_service();
+
+        for (ino, kind, perm) in [
+            (ROOT_INO, FileKind::Directory, 0o555),
+            (METADATA_INO, FileKind::Directory, 0o755),
+            (DATA_INO, FileKind::Directory, 0o555),
+        ] {
+            let attr = svc.getattr(ino).expect("getattr directory");
+            assert_eq!((attr.kind, attr.perm), (kind, perm), "inode {ino}");
+        }
+        let stats = svc.getattr(STATS_INO).expect("getattr root stats");
+        assert_eq!((stats.kind, stats.perm), (FileKind::RegularFile, 0o444));
+        assert!(stats.size > 0, "the root stats must have rendered content");
+
+        let derived = InodeManager::make_stats_ino(DATA_INO);
+        let derived_attr = svc.getattr(derived).expect("getattr derived stats");
+        assert_eq!(
+            (derived_attr.kind, derived_attr.perm),
+            (FileKind::RegularFile, 0o444)
+        );
+        assert!(derived_attr.size > 0);
+        assert!(matches!(svc.getattr(999_999_999), Err(FsError::NotFound)));
+    }
+
+    /// C-2.1: lookup resolves exactly the three root namespaces, and `.stats`
+    /// exists only where the stats namespace defines it.
+    #[test]
+    fn lookup__resolves_namespaces_and_their_own_stats_only() {
+        let mut svc = bare_service();
+        for (name, ino, kind) in [
+            ("metadata", METADATA_INO, FileKind::Directory),
+            ("data", DATA_INO, FileKind::Directory),
+            (".stats", STATS_INO, FileKind::RegularFile),
+        ] {
+            let entry = svc
+                .lookup(ROOT_INO, name)
+                .expect("lookup root child")
+                .unwrap_or_else(|| panic!("root is missing {name}"));
+            assert_eq!((entry.ino, entry.attr.kind), (ino, kind), "{name}");
+        }
+        assert!(svc
+            .lookup(ROOT_INO, "other")
+            .expect("lookup other")
+            .is_none());
+        assert!(svc
+            .lookup(METADATA_INO, "missing")
+            .expect("lookup missing")
+            .is_none());
+        assert!(svc
+            .lookup(METADATA_INO, ".stats")
+            .expect("lookup metadata stats")
+            .is_none());
+        let stats = svc
+            .lookup(DATA_INO, ".stats")
+            .expect("lookup data stats")
+            .expect("data/ must expose .stats");
+        assert!(InodeManager::is_stats_ino(stats.ino));
+        assert_eq!(stats.attr.kind, FileKind::RegularFile);
+        assert_eq!(stats.attr.perm, 0o444);
+    }
+
+    /// C-2.4: `mknod` only accepts `.torrent` names in the writable metadata
+    /// namespace, reports a duplicate, and leaves the created file empty.
+    #[test]
+    fn mknod__rejects_data_namespace_and_bad_suffix_and_detects_duplicates() {
+        let mut svc = bare_service();
+
+        assert_eq!(
+            svc.mknod(DATA_INO, "x.torrent").unwrap_err(),
+            FsError::ReadOnlyFileSystem
+        );
+        assert_eq!(
+            svc.mknod(METADATA_INO, "x.txt").unwrap_err(),
+            FsError::InvalidArgument
+        );
+        let created = svc.mknod(METADATA_INO, "x.torrent").expect("mknod");
+        assert_eq!(created.attr.kind, FileKind::RegularFile);
+        assert_eq!(created.attr.perm, 0o444);
+        assert_eq!(created.attr.size, 0);
+        assert_eq!(
+            svc.mknod(METADATA_INO, "x.torrent").unwrap_err(),
+            FsError::AlreadyExists
+        );
+        let attr = svc.getattr(created.ino).expect("getattr created file");
+        assert_eq!(
+            (attr.kind, attr.perm, attr.size),
+            (FileKind::RegularFile, 0o444, 0)
+        );
+    }
+
+    /// C-6.1 / C-6.2: a torrent-root `.stats` renders that seed's own block,
+    /// while a derived stats inode with no matching torrent degrades instead
+    /// of inventing a torrent.
+    #[test]
+    fn read_stats__torrent_root_renders_that_torrent() {
+        let mut svc = service_with_db();
+        let files = vec![FileEntry {
+            path: "seed/a.bin".to_string(),
+            size: 4,
+        }];
+        {
+            let mut db = svc.db.as_ref().unwrap().lock().unwrap();
+            db.insert_torrent_with_files(
+                "",
+                "seed",
+                "seed.torrent",
+                4,
+                "hash-stats-torrent",
+                1,
+                &files,
+            )
+            .unwrap();
+        }
+        let root = svc
+            .lookup(DATA_INO, "seed.torrent")
+            .expect("lookup torrent root")
+            .expect("the torrent must project");
+        let stats_ino = InodeManager::make_stats_ino(root.ino);
+        let text =
+            String::from_utf8_lossy(&svc.read_stats(StatsKind::StatsInode { ino: stats_ino }))
+                .to_string();
+        assert!(
+            text.contains("seed"),
+            "the seed must appear in its stats: {text}"
+        );
+        assert!(
+            !text.contains("not found"),
+            "an existing torrent must not render as missing: {text}"
+        );
+
+        let unknown = InodeManager::make_stats_ino(DATA_DIR_INO_BASE + 9_999);
+        let text = String::from_utf8_lossy(&svc.read_stats(StatsKind::StatsInode { ino: unknown }))
+            .to_string();
+        assert!(
+            text.contains("not available") || text.contains("not found"),
+            "an unknown stats inode must degrade explicitly: {text}"
+        );
     }
 }

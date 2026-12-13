@@ -241,6 +241,23 @@ struct EngineState {
     /// recovery after a publication failure announces once, not on every
     /// retry read, and a cleared failure record starts a new epoch.
     publish_failure_reannounced: HashSet<String>,
+    /// Per-info_hash "the failure record already revoked the piece's
+    /// completion and asked for it again" marks.  One revocation and one
+    /// re-demand per record, cleared with the record: repeating either on
+    /// every poll would re-request a piece that fails again on every attempt.
+    publish_failure_rebuilt: HashSet<String>,
+    /// Last tracker announce made while recovering a publish failure, so the
+    /// recovery re-probes the swarm on a bounded cadence instead of once or on
+    /// every poll.
+    publish_failure_reannounce_at: HashMap<String, Instant>,
+    /// Last handle rebuild driven by a read while the failure record stands and
+    /// the swarm has no peer.  The pause armed every peer's reconnect timer, so
+    /// the same mount cannot fetch the piece again without a fresh handle
+    /// (C-5.5.5); the throttle keeps one rebuild per window.
+    publish_failure_rebuild_at: HashMap<String, Instant>,
+    /// Rebuilds spent on this failure record.  Bounded, so a retrying read
+    /// cannot keep replacing the handle before the fresh swarm connects.
+    publish_failure_rebuild_count: HashMap<String, u32>,
 }
 
 /// Join the thread behind `join`, either unconditionally (`None`) or bounded by
@@ -404,6 +421,10 @@ impl DownloadEngine {
                     reader_demand_until: None,
                     slow_swarm_since: HashMap::new(),
                     publish_failure_reannounced: HashSet::new(),
+                    publish_failure_rebuilt: HashSet::new(),
+                    publish_failure_reannounce_at: HashMap::new(),
+                    publish_failure_rebuild_at: HashMap::new(),
+                    publish_failure_rebuild_count: HashMap::new(),
                 };
                 let _ = init_tx.send(Ok(()));
                 engine_loop(state, rx);
@@ -689,7 +710,21 @@ impl DownloadEngine {
             size,
             reply: tx,
         })?;
-        rx.recv().map_err(|_| Self::disconnected())?
+        // The engine answers inside `read_wait_budget_secs`; the margin is a
+        // backstop so a read it fails to settle errors out instead of blocking
+        // this caller forever.
+        let wait_budget = Duration::from_secs(
+            self.read_wait_budget_secs()
+                .saturating_add(READ_SETTLE_MARGIN_SECS),
+        );
+        match rx.recv_timeout(wait_budget) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(TorrentError::Timeout(format!(
+                "the download engine did not settle the read within {}s",
+                wait_budget.as_secs()
+            ))),
+            Err(RecvTimeoutError::Disconnected) => Err(Self::disconnected()),
+        }
     }
 
     /// Piece status for a torrent (synchronous).
@@ -768,6 +803,20 @@ impl Drop for DownloadEngine {
 /// piece-priority vector instead (see [`PieceScheduler::recompute`]).
 const UPLOAD_MODE_FLAG: u64 = 1 << 1;
 
+/// Cadence for re-announcing while a publish failure is being recovered.  The
+/// pause announces the peer as stopped, so the tracker drops it; one announce
+/// can land before the seeder re-registers, and libtorrent's next interval is
+/// far past a read window.
+const FOLLOW_UP_REANNOUNCE: Duration = Duration::from_secs(1);
+
+/// Cadence for replacing the handle while a recorded publish failure leaves the
+/// torrent running with no peer.  A read drives it (C-5.5.5), and one rebuild
+/// per window avoids re-adding the torrent on every poll.
+const FOLLOW_UP_REBUILD: Duration = Duration::from_secs(2);
+
+/// Rebuilds allowed per failure record.
+const MAX_FAILURE_REBUILDS: u32 = 3;
+
 /// Upper bound (seconds) on the `force_recheck` wait in the stale-piece path.
 /// It runs before peer discovery in the same read, so it adds to the read
 /// budget.
@@ -781,6 +830,13 @@ pub(crate) const RECHECK_WAIT_CAP_SECS: u64 = 10;
 /// whole-file `cat` fans out into one 128 KiB chunk read per command, each
 /// previously paying its own no-seeder window.
 pub(crate) const NO_SEEDER_FAST_FAIL_SECS: u64 = 0;
+
+/// Seconds the caller waits past the engine's own worst-case read budget
+/// ([`read_wait_budget_secs`]) before treating the engine as not having
+/// settled the read.  A backstop only: a read the engine answers returns well
+/// inside that budget, and a read it cannot settle must fail instead of
+/// blocking the caller (a FUSE worker) forever.
+pub(crate) const READ_SETTLE_MARGIN_SECS: u64 = 5;
 
 /// Peer-discovery window (seconds) for a read that finds an empty swarm: how
 /// long it waits for a peer or seeder to appear before the swarm counts as
@@ -1659,6 +1715,9 @@ struct PendingRead {
     /// Last time this read resumed the torrent while it sat in a settling
     /// state; see [`EngineState::kick_paused_settling`].
     settle_kick_at: Instant,
+    /// This read already re-based its clock when it entered a settling state;
+    /// one fixed deadline per entry, not a per-tick reset.
+    settle_rebased: bool,
     /// This read already rechecked the published piece that replaced a stale
     /// publication-failure record.  A record that survives the recheck (a
     /// broken publish path) must not restart the check on every poll.
@@ -1696,6 +1755,7 @@ impl PendingRead {
             saw_checking: false,
             reader_id: None,
             settle_kick_at: now,
+            settle_rebased: false,
             stale_publish_recheck_done: false,
             waiting_since: now,
         }
@@ -1835,6 +1895,64 @@ fn engine_loop(mut state: EngineState, rx: Receiver<Command>) {
         consumer.stop();
     }
     tracing::info!("Download engine stopped");
+}
+
+/// The engine-loop actions a batch of parked reads needs.  [`EngineState`]
+/// implements it in production; the parked-loop ordering tests supply a
+/// recorder, so [`step_parked_reads`] is exercised as the real control flow.
+trait ParkedReadOps {
+    fn poll(&mut self, read: &mut PendingRead) -> Option<TorrentResult<Vec<u8>>>;
+    fn finish(&mut self, read: &PendingRead, result: TorrentResult<Vec<u8>>);
+    fn recover(&mut self, read: &PendingRead);
+}
+
+impl ParkedReadOps for EngineState {
+    fn poll(&mut self, read: &mut PendingRead) -> Option<TorrentResult<Vec<u8>>> {
+        self.poll_read(read)
+    }
+
+    fn finish(&mut self, read: &PendingRead, result: TorrentResult<Vec<u8>>) {
+        self.finish_read(read, result)
+    }
+
+    fn recover(&mut self, read: &PendingRead) {
+        self.recover_paused_after_publish_failure(&read.info_hash)
+    }
+}
+
+/// Advance one batch of parked reads: a read that can already hand over a
+/// published prefix is answered before any recovery, so the prefix is
+/// delivered without clearing errors, resuming, re-announcing or re-demanding
+/// the failed piece; only a read with nothing to deliver runs the per-torrent
+/// recovery first (C-5.5.7).  A publish failure can land while reads are
+/// parked, so each torrent is recovered once per batch.
+fn step_parked_reads(
+    store: &PieceStore,
+    reads: Vec<PendingRead>,
+    ops: &mut dyn ParkedReadOps,
+) -> Vec<PendingRead> {
+    let mut remaining: Vec<PendingRead> = Vec::with_capacity(reads.len());
+    let mut recovered: Vec<String> = Vec::new();
+    for mut read in reads {
+        let deliverable = read_has_deliverable_prefix(
+            store,
+            &read.info_hash,
+            read.start_piece,
+            read.end_piece,
+            read.piece_length,
+            read.absolute_offset,
+            read.end_offset,
+        );
+        if !deliverable && !recovered.iter().any(|hash| hash == &read.info_hash) {
+            ops.recover(&read);
+            recovered.push(read.info_hash.clone());
+        }
+        match ops.poll(&mut read) {
+            Some(result) => ops.finish(&read, result),
+            None => remaining.push(read),
+        }
+    }
+    remaining
 }
 
 impl EngineState {
@@ -2014,6 +2132,8 @@ impl EngineState {
         self.sourceless.remove(info_hash);
         self.publish_failure_epoch.remove(info_hash);
         self.publish_failure_reannounced.remove(info_hash);
+        self.publish_failure_rebuilt.remove(info_hash);
+        self.publish_failure_reannounce_at.remove(info_hash);
         Ok(())
     }
 
@@ -2165,7 +2285,7 @@ impl EngineState {
             )));
             return;
         }
-        let prepared = match self.prepare_read(info, file_index, offset, size) {
+        let mut prepared = match self.prepare_read(info, file_index, offset, size) {
             Ok(Some(prepared)) => prepared,
             // An empty range (offset past EOF, or a zero-span slice) is a
             // legitimate empty read, not a download failure.
@@ -2179,13 +2299,89 @@ impl EngineState {
             }
         };
 
+        // A record whose piece has since been published is stale: the final
+        // file is the evidence the failure is over, so the record and its
+        // incomplete registration are dropped before the range is judged.  A
+        // read that trusted them would stop at a piece that is already on
+        // disk, truncating a complete crossing read to a short one
+        // (C-5.5.4, C-5.5.5).
+        for piece_idx in prepared.start_piece..=prepared.end_piece {
+            if libtorrent_sys::fault::piece_publish_failed(&prepared.info_hash, piece_idx) {
+                if let Some(expected) = prepared.info.piece_size(piece_idx) {
+                    if clear_stale_publish_failure_at(
+                        &self.store,
+                        &prepared.info_hash,
+                        piece_idx,
+                        expected,
+                    )
+                    .is_some()
+                    {
+                        self.publish_failure_rebuilt.remove(&prepared.info_hash);
+                    }
+                }
+            }
+        }
+        // A read whose range still holds a recorded failure answers from what
+        // is already published before any recovery runs: a non-empty prefix
+        // (or the piece error) is delivered without re-checking, re-announcing,
+        // rebuilding or re-demanding the failed piece (C-5.5.7).  Only when
+        // there is no answer to deliver does the bounded recovery run.
+        let answer_ready = (prepared.start_piece..=prepared.end_piece)
+            .find(|&piece| libtorrent_sys::fault::piece_publish_failed(&prepared.info_hash, piece))
+            .and_then(|piece_idx| {
+                failed_piece_outcome(
+                    prepared.start_piece,
+                    piece_idx,
+                    prepared.piece_length,
+                    prepared.absolute_offset,
+                    prepared.end_offset,
+                    |index| {
+                        self.store
+                            .read_piece(&PieceStore::piece_key(&prepared.info_hash, index))
+                            .ok()
+                    },
+                )
+                .map(|answer| (piece_idx, answer))
+            });
+        if let Some(answer) = answer_ready.as_ref().map(|(_, answer)| answer) {
+            // A non-empty prefix goes out before any recovery: no re-check,
+            // re-announce, rebuild or re-demand runs ahead of it (C-5.5.7).
+            // Without a prefix (the read starts inside the failed piece, or
+            // the failure is ahead of it) the bounded recovery runs below.
+            if let Ok(prefix) = answer {
+                if !prefix.is_empty() {
+                    let _ = reply.send(Ok(prefix.clone()));
+                    return;
+                }
+            }
+        }
+        // Nothing to hand over yet: this is the read's demand, so a handle an
+        // earlier disk error left unusable is replaced before the wait.
+        if let Err(e) = self.rebuild_paused_handle(&prepared.info_hash, &prepared.info) {
+            let _ = reply.send(Err(e));
+            return;
+        }
+        // The fresh handle starts in checking/allocating; the wait machine
+        // judges that state, not the stalled handle's status.
+        if let Ok(status) = self
+            .handles
+            .get(&prepared.info_hash)
+            .map_or(Err(()), |handle| handle.status().map_err(|_| ()))
+        {
+            prepared.status = status;
+        }
         // A publication failure anywhere in this torrent pauses libtorrent on
         // the disk error it delivered, which also drops the swarm: unrelated
         // reads then find no peer and wait out their whole window. Keep the
         // torrent running — the failed piece stays unavailable (C-5.5.4) while
         // everything else is still fetched on demand (C-5.5.5).
         self.recover_paused_after_publish_failure(&prepared.info_hash);
-
+        self.rebuild_due_after_publish_failure(&prepared.info_hash);
+        // A recorded publish failure is re-demanded when the read actually
+        // reaches that piece (the piece-wait branch), not on arrival: demanding
+        // it here would re-request the failed piece before the read's own
+        // prefix is served, and its failing publish would drop the swarm the
+        // prefix still needs (C-5.5.5, C-5.5.7).
         let mut read = PendingRead::new(prepared, reply);
         if is_settling_state(read.status.state) {
             // Wait for the torrent to finish checking/allocating first: both
@@ -2204,6 +2400,30 @@ impl EngineState {
         self.pending_reads.push(read);
     }
 
+    /// Replace a handle an earlier disk error left behind — paused, or resumed
+    /// with every peer's reconnect timer armed — so a read that has to wait for
+    /// this torrent can reach the swarm again inside a read window.
+    ///
+    /// Runs only when the read has nothing to hand over: a read that can serve
+    /// a published prefix returns before this, so answering never waits on a
+    /// rebuild (C-5.5.7).
+    fn rebuild_paused_handle(
+        &mut self,
+        info_hash: &str,
+        info: &Arc<TorrentInfo>,
+    ) -> TorrentResult<()> {
+        if self
+            .handles
+            .get(info_hash)
+            .is_some_and(|handle| handle.is_paused())
+            || self.publish_failure_epoch.contains_key(info_hash)
+        {
+            self.rebuild_handle_after_publish_failure(info_hash, info)?;
+            self.publish_failure_epoch.remove(info_hash);
+        }
+        Ok(())
+    }
+
     /// Recover a torrent from a piece publication failure: clear the disk
     /// error libtorrent paused it on, resume it, and stop wanting the pieces
     /// whose publish failed.
@@ -2213,11 +2433,15 @@ impl EngineState {
     /// piece that stays wanted is re-requested, fails again and pauses the
     /// torrent once more, so the swarm never stays up. The failed pieces stay
     /// unavailable (C-5.5.4) until a read that needs one clears its record and
-    /// demands it again (C-5.5.5, [`Self::answer_failed_piece`]).
+    /// demands it again (C-5.5.5, [`Self::note_publish_failure`]).
     fn recover_paused_after_publish_failure(&mut self, info_hash: &str) {
         let failed = libtorrent_sys::fault::failed_pieces(info_hash);
         if failed.is_empty() {
             self.publish_failure_reannounced.remove(info_hash);
+            self.publish_failure_rebuilt.remove(info_hash);
+            self.publish_failure_reannounce_at.remove(info_hash);
+            self.publish_failure_rebuild_at.remove(info_hash);
+            self.publish_failure_rebuild_count.remove(info_hash);
             return;
         }
         // The pause that delivered this failure dropped every peer, so an
@@ -2231,18 +2455,86 @@ impl EngineState {
         };
         handle.clear_error();
         handle.resume();
-        // The pause dropped every peer; one announce per failure epoch lets
-        // the tracker hand the seeder back. Re-announcing on every retry read
-        // would hammer the tracker instead.
+        // The pause announced this peer as stopped, so the tracker dropped it;
+        // one announce can also race the seeder's own re-registration, and
+        // libtorrent's next interval is far past a read window.  Re-probe on a
+        // bounded cadence until the record clears (C-5.5.5).
+        let now = Instant::now();
+        let due = self
+            .publish_failure_reannounce_at
+            .get(info_hash)
+            .map_or(true, |last| {
+                now.saturating_duration_since(*last) >= FOLLOW_UP_REANNOUNCE
+            });
+        if due {
+            let _ = handle.force_reannounce();
+            self.publish_failure_reannounce_at
+                .insert(info_hash.to_string(), now);
+        }
+        // The suppression is once per record: doing it every tick would race
+        // the retry read's re-demand and re-request a piece that already
+        // failed.
         if self
             .publish_failure_reannounced
             .insert(info_hash.to_string())
         {
-            let _ = handle.force_reannounce();
+            for piece_idx in failed {
+                self.scheduler.piece_failed(handle, info_hash, piece_idx);
+            }
         }
-        for piece_idx in failed {
-            self.scheduler.piece_failed(handle, info_hash, piece_idx);
+    }
+
+    /// Replace the handle when a recorded publish failure leaves the torrent
+    /// running with no peer.
+    ///
+    /// The pause that delivered the failure armed every peer's reconnect timer,
+    /// so resuming and re-announcing cannot bring the seeder back inside a read
+    /// window; a fresh handle starts with an empty peer list and reconnects,
+    /// which is what lets the same mount fetch the piece again (C-5.5.5).  It
+    /// is read-driven and throttled: a read waiting on the torrent asks for the
+    /// rebuild, and one rebuild per [`FOLLOW_UP_REBUILD`] window is enough.
+    /// Once the read has left `WaitState` it no longer triggers rebuilds: a
+    /// second replacement would push the discovery window back again.
+    fn rebuild_due_after_publish_failure(&mut self, info_hash: &str) {
+        if libtorrent_sys::fault::failed_pieces(info_hash).is_empty() {
+            return;
         }
+        if self.publish_failure_epoch.contains_key(info_hash) {
+            return;
+        }
+        let peers = self
+            .handles
+            .get(info_hash)
+            .and_then(|handle| handle.status().ok())
+            .map(|status| status.num_peers + status.num_seeds)
+            .unwrap_or(0);
+        if peers > 0 {
+            return;
+        }
+        let now = Instant::now();
+        let due = self
+            .publish_failure_rebuild_at
+            .get(info_hash)
+            .map_or(true, |last| {
+                now.saturating_duration_since(*last) >= FOLLOW_UP_REBUILD
+            });
+        if !due {
+            return;
+        }
+        let spent = self
+            .publish_failure_rebuild_count
+            .get(info_hash)
+            .copied()
+            .unwrap_or(0);
+        if spent >= MAX_FAILURE_REBUILDS {
+            return;
+        }
+        self.publish_failure_rebuild_count
+            .insert(info_hash.to_string(), spent + 1);
+        self.publish_failure_rebuild_at
+            .insert(info_hash.to_string(), now);
+        self.publish_failure_epoch
+            .insert(info_hash.to_string(), now);
     }
 
     /// Drop this info_hash's peer-discovery evidence: the "swarm is empty"
@@ -2291,20 +2583,6 @@ impl EngineState {
     ) -> TorrentResult<Option<PreparedRead>> {
         self.ensure_handle(&info)?;
         let info_hash = hex::encode(info.info_hash()?);
-        // A read that needs this torrent is the demand that must recover a
-        // handle an earlier disk error left behind: paused, or resumed but
-        // with every peer's reconnect timer armed.  Either way the old handle
-        // cannot reach the swarm again inside a read window, so the read
-        // starts from a fresh one.
-        if self
-            .handles
-            .get(&info_hash)
-            .is_some_and(|handle| handle.is_paused())
-            || self.publish_failure_epoch.contains_key(&info_hash)
-        {
-            self.rebuild_handle_after_publish_failure(&info_hash, &info)?;
-            self.publish_failure_epoch.remove(&info_hash);
-        }
 
         // ── Collect handle metadata (scoped borrow) ────────────────────
         let (piece_length, num_pieces, total_size, file_start_offset, file_size, status) = {
@@ -2749,6 +3027,7 @@ impl EngineState {
         // true AND the file on disk reaches the expected size.  Stale pieces
         // still need a deadline so libtorrent re-requests them.
         if let Some(handle) = self.handles.get(&read.info_hash) {
+            let mut rank = 0i32;
             for piece_idx in read.start_piece..=read.end_piece {
                 let piece_key = PieceStore::piece_key(&read.info_hash, piece_idx);
                 let expected = PieceStore::expected_piece_size(
@@ -2759,8 +3038,17 @@ impl EngineState {
                 );
                 let truly_available = handle.have_piece(piece_idx)
                     && !self.store.has_stale_piece(&piece_key, expected);
-                if !truly_available {
-                    handle.set_piece_deadline(piece_idx, 0);
+                // A recorded publish failure is re-fetched only by the read
+                // that answers it (C-5.5.5); a deadline here would pull it back
+                // into the download and re-pause the swarm (C-6.3.3).
+                let failed =
+                    libtorrent_sys::fault::piece_publish_failed(&read.info_hash, piece_idx);
+                if !truly_available && !failed {
+                    // Order the range instead of giving every piece the same
+                    // zero deadline: equal deadlines let libtorrent fetch the
+                    // failed piece before the readable prefix (C-6.3.3).
+                    handle.set_piece_deadline(piece_idx, rank.saturating_mul(100));
+                    rank = rank.saturating_add(1);
                 }
             }
         }
@@ -2776,6 +3064,40 @@ impl EngineState {
         if !self.handles.contains_key(&read.info_hash) {
             return Some(Err(Self::missing()));
         }
+        // Answering comes before any recovery: a read that can hand over a
+        // published prefix or its piece error does so without waiting on a
+        // rebuild, a re-check, a re-announce or a re-demand (C-5.5.7).
+        // A known-failed piece outranks every wait. Its data is unavailable
+        // until a later publish succeeds (C-5.5.4, C-5.5.7), so the read must
+        // answer with the piece error that becomes `EIO` instead of spending a
+        // state or swarm window that would surface as a discovery timeout —
+        // and the torrent is paused on the disk error a failed publish left
+        // behind, so the wait would never finish on its own.
+        if let Some(piece_idx) = (read.start_piece..=read.end_piece)
+            .find(|&piece| libtorrent_sys::fault::piece_publish_failed(&read.info_hash, piece))
+        {
+            // A later publish of that piece leaves a complete file at the
+            // final path; the record and the incomplete registration are then
+            // stale evidence, not a failure this read has to answer.  The
+            // published file is the evidence the failure is over, so the piece
+            // is served from disk instead of waiting for another download.
+            if self.clear_stale_publish_failure(read, piece_idx) {
+                // The piece is registered complete and queued for the disk
+                // read; fall through to the phase poll that consumes it.
+            } else if let Some(answer) = self.failed_piece_answer(read, piece_idx) {
+                // C-5.5.7: whichever side of the failed piece the request
+                // starts on, a serviceable answer is handed over at once — the
+                // piece error when it starts inside it, the contiguous
+                // published prefix when it starts before it.  A non-empty
+                // prefix triggers nothing else: re-checking, rebuilding or
+                // re-demanding the failed piece here would re-pause the swarm
+                // the prefix was just served from.
+                if answer.is_err() {
+                    self.note_publish_failure(&read.info_hash, piece_idx);
+                }
+                return Some(answer);
+            }
+        }
         // A pause (or an answered publish failure, whose pause armed the peer
         // reconnect timers) can leave the handle unable to reach the swarm
         // again: rebuild it and let the wait machine run on the fresh one.
@@ -2788,38 +3110,60 @@ impl EngineState {
             match self.rebuild_handle_after_publish_failure(&read.info_hash, &read.info) {
                 Ok(()) => {
                     self.publish_failure_epoch.remove(&read.info_hash);
+                    // Keep the read's progress: the rebuild gives it a fresh
+                    // swarm, not a restart.  The fresh handle's priorities are
+                    // zeroed, so its demand is registered again, and pieces
+                    // that already have complete data stay at priority 0 so
+                    // they are served from the cache (C-5.5.4).
                     read.reader_id = None;
-                    read.phase = ReadPhase::WaitState;
+                    if let Some(handle) = self.handles.get(&read.info_hash) {
+                        match self.scheduler.reader_added(
+                            handle,
+                            &read.info,
+                            read.file_index,
+                            read.offset,
+                            read.size,
+                            &self.store,
+                        ) {
+                            Ok(id) => read.reader_id = Some(id),
+                            Err(e) => {
+                                tracing::warn!("reader_added after rebuild failed: {:?}", e);
+                            }
+                        }
+                        for piece_idx in read.start_piece..=read.end_piece {
+                            let key = PieceStore::piece_key(&read.info_hash, piece_idx);
+                            if self
+                                .store
+                                .cache_manager()
+                                .lock()
+                                .map(|c| {
+                                    PieceStore::is_piece_complete_in_cache(
+                                        &c,
+                                        &key,
+                                        piece_idx,
+                                        read.piece_length,
+                                        read.num_pieces,
+                                        read.total_size,
+                                    )
+                                })
+                                .unwrap_or(false)
+                            {
+                                handle.set_piece_priority(piece_idx, 0);
+                            }
+                        }
+                    }
                     read.phase_start = Instant::now();
+                    read.piece_wait_start = Instant::now();
                 }
                 Err(e) => return Some(Err(e)),
             }
             return None;
         }
 
-        // A known-failed piece outranks every wait. Its data is unavailable
-        // until a later publish succeeds (C-5.5.4, C-5.5.7), so the read must
-        // answer with the piece error that becomes `EIO` instead of spending a
-        // state or swarm window that would surface as a discovery timeout —
-        // and the torrent is paused on the disk error a failed publish left
-        // behind, so the wait would never finish on its own.
-        if let Some(piece_idx) = (read.start_piece..=read.end_piece)
-            .find(|&piece| libtorrent_sys::fault::piece_publish_failed(&read.info_hash, piece))
-        {
-            // A later publish of that piece leaves a complete file at the
-            // final path; the record and the incomplete registration are then
-            // stale evidence, not a failure this read has to answer.  Recheck
-            // so libtorrent verifies the published bytes instead of
-            // downloading them again.
-            if self.clear_stale_publish_failure(read, piece_idx) {
-                if !read.stale_publish_recheck_done && self.start_recheck(read) {
-                    read.stale_publish_recheck_done = true;
-                    return None;
-                }
-            } else {
-                return Some(self.answer_failed_piece(read, piece_idx));
-            }
+        if matches!(read.phase, ReadPhase::WaitState) {
+            self.rebuild_due_after_publish_failure(&read.info_hash);
         }
+
         match read.phase {
             ReadPhase::WaitState => self.poll_wait_state(read),
             ReadPhase::Recheck => self.poll_recheck(read),
@@ -2828,40 +3172,57 @@ impl EngineState {
         }
     }
 
-    /// Answer a read blocked on a piece whose publication failed: drop the
+    /// Record that a read met a piece whose publication failed: drop the
     /// torrent error left by the disk write and resume it, so a later read on
-    /// this mount can fetch the piece again (C-5.5.5), forget the failure
-    /// record so that read may trigger a fresh attempt, and report the piece
-    /// error. Completion itself is restored only by a successful publish.
-    fn answer_failed_piece(
-        &mut self,
+    /// this mount can fetch the piece again (C-5.5.5), and re-demand the piece.
+    ///
+    /// The resume runs once per failure epoch: repeat reads of the same
+    /// failure must not re-announce on every poll, while the re-demand is what
+    /// keeps the retry alive and is cheap next to an announce (C-5.5.5).  The
+    /// failure record is not consumed here, so a later read gets the same
+    /// answer; a successful publish clears it.
+    fn note_publish_failure(&mut self, info_hash: &str, piece_idx: i32) {
+        if self.publish_failure_rebuilt.insert(info_hash.to_string()) {
+            if let Some(handle) = self.handles.get(info_hash) {
+                handle.clear_error();
+                handle.resume();
+                let _ = handle.force_reannounce();
+                // C-5.5.4: a failed publish must leave the piece neither
+                // complete nor locally available.  libtorrent still holds its
+                // have-bit (the blocks were written), so without a recheck it
+                // never asks for the data again and the publish never retries.
+                let _ = handle.force_recheck();
+            }
+            // The pause's empty-swarm evidence is void (C-5.5.5).
+            self.forget_sourceless_evidence(info_hash);
+            // The re-demand is what keeps the retry alive (C-5.5.5).
+            self.scheduler.piece_retry(info_hash, piece_idx);
+        }
+    }
+
+    /// Answer a read at a piece whose publication failed (C-5.5.4 as ruled on
+    /// 2026-12-12): a read that starts inside the failed piece is the piece
+    /// error, and one that starts before it is the contiguous published
+    /// prefix.  `None` means the prefix is empty, so the read stays parked and
+    /// the C-4.2 wait windows judge it while the prefix fills in.
+    fn failed_piece_answer(
+        &self,
         read: &PendingRead,
         piece_idx: i32,
-    ) -> TorrentResult<Vec<u8>> {
-        if let Some(handle) = self.handles.get(&read.info_hash) {
-            handle.clear_error();
-            handle.resume();
-            let _ = handle.force_reannounce();
-        }
-        libtorrent_sys::fault::clear_piece_publish_failed(&read.info_hash, piece_idx);
-        // Answering the failure ends this epoch: the empty-swarm evidence its
-        // pause produced is void, so the next read probes again instead of
-        // failing on a verdict that describes the pause (C-5.5.5).
-        self.forget_sourceless_evidence(&read.info_hash);
-        self.publish_failure_reannounced.remove(&read.info_hash);
-        // The pause armed every peer's reconnect timer, so this handle cannot
-        // reach the seeder again inside a read window even after a resume.
-        // Record the epoch: the next read starts from a fresh handle instead
-        // (C-5.5.5).
-        self.publish_failure_epoch
-            .insert(read.info_hash.clone(), Instant::now());
-        // The recovery stopped wanting this piece; the retry that follows the
-        // piece error has to be able to request it again (C-5.5.5).
-        self.scheduler.piece_retry(&read.info_hash, piece_idx);
-        Err(TorrentError::PieceNotReady(format!(
-            "piece {} failed to publish; unavailable until a later publish succeeds",
-            piece_idx
-        )))
+    ) -> Option<TorrentResult<Vec<u8>>> {
+        let store = &self.store;
+        failed_piece_outcome(
+            read.start_piece,
+            piece_idx,
+            read.piece_length,
+            read.absolute_offset,
+            read.end_offset,
+            |index| {
+                store
+                    .read_piece(&PieceStore::piece_key(&read.info_hash, index))
+                    .ok()
+            },
+        )
     }
 
     /// Forget a recorded publication failure whose piece has since been
@@ -2874,21 +3235,24 @@ impl EngineState {
     /// them would answer `EIO` on every retry even though the data is on disk
     /// (C-5.5.4, C-5.5.5).  The record stays unverified, so the read still
     /// verifies the bytes before serving them.
-    fn clear_stale_publish_failure(&mut self, read: &PendingRead, piece_idx: i32) -> bool {
+    fn clear_stale_publish_failure(&mut self, read: &mut PendingRead, piece_idx: i32) -> bool {
         let Some(expected) = read.info.piece_size(piece_idx) else {
             return false;
         };
-        if !self
-            .store
-            .is_published_piece(&read.info_hash, piece_idx, expected)
-        {
-            return false;
+        // The published file is the evidence the failure is over: register the
+        // piece complete (which also drops the `.incomplete` registration) and
+        // hand it to this read's disk path.  Re-requesting it would download a
+        // piece that is already on disk (C-5.5.4).
+        match clear_stale_publish_failure_at(&self.store, &read.info_hash, piece_idx, expected) {
+            Some(registered) => {
+                self.publish_failure_rebuilt.remove(&read.info_hash);
+                if registered {
+                    read.cached_pieces.insert(piece_idx);
+                }
+                true
+            }
+            None => false,
         }
-        libtorrent_sys::fault::clear_piece_publish_failed(&read.info_hash, piece_idx);
-        // The failure took the piece out of the wanted set; the read needs it
-        // requested again now that it can be served.
-        self.scheduler.piece_retry(&read.info_hash, piece_idx);
-        true
     }
 
     /// Poll a read waiting for the torrent to leave a checking/allocating
@@ -2913,8 +3277,18 @@ impl EngineState {
                 read.status = s;
                 if is_settling {
                     self.kick_paused_settling(read);
+                    // A rebuilt handle spends time in checking/allocating; that
+                    // phase is not the read's discovery window, so its clock
+                    // starts on entry.  One fixed deadline, not a per-tick
+                    // reset, so a torrent that never leaves checking still
+                    // releases the read and its reader demand (C-4.2).
+                    if !read.settle_rebased {
+                        read.settle_rebased = true;
+                        read.phase_start = Instant::now();
+                    }
                     None
                 } else {
+                    read.settle_rebased = false;
                     self.after_settling(read)
                 }
             }
@@ -3243,12 +3617,24 @@ impl EngineState {
             // the piece error immediately so the FUSE layer answers `EIO`.
             if libtorrent_sys::fault::piece_publish_failed(&read.info_hash, piece_idx) {
                 if self.clear_stale_publish_failure(read, piece_idx) {
-                    if !read.stale_publish_recheck_done && self.start_recheck(read) {
-                        read.stale_publish_recheck_done = true;
-                        return None;
+                    // The published piece is served from disk; fall through.
+                } else if let Some(answer) = self.failed_piece_answer(read, piece_idx) {
+                    // A serviceable answer goes out before any recovery: a
+                    // non-empty prefix is handed over without re-checking,
+                    // re-announcing, rebuilding or re-demanding the failed
+                    // piece (C-5.5.7).
+                    if answer.is_err() {
+                        // No prefix: the read has already run its bounded
+                        // recovery on entry; record the failure and answer the
+                        // piece error.
+                        self.note_publish_failure(&read.info_hash, piece_idx);
                     }
+                    return Some(answer);
                 } else {
-                    return Some(self.answer_failed_piece(read, piece_idx));
+                    // No prefix to hand over: recover and fall through to the
+                    // wait window so this read still times out (C-4.2) instead
+                    // of parking on a piece that cannot complete yet.
+                    self.note_publish_failure(&read.info_hash, piece_idx);
                 }
             }
             if stale {
@@ -3478,22 +3864,12 @@ impl EngineState {
             return;
         }
         let parked = std::mem::take(&mut self.pending_reads);
-        let mut remaining = Vec::with_capacity(parked.len());
-        let mut recovered: Vec<String> = Vec::new();
-        for mut read in parked {
-            // A publish failure can land while these reads are parked; recover
-            // once per torrent per tick so a paused handle does not sit out the
-            // whole wait it is parked in.
-            if !recovered.iter().any(|hash| hash == &read.info_hash) {
-                self.recover_paused_after_publish_failure(&read.info_hash);
-                recovered.push(read.info_hash.clone());
-            }
-            match self.poll_read(&mut read) {
-                Some(result) => self.finish_read(&read, result),
-                None => remaining.push(read),
-            }
-        }
-        self.pending_reads = remaining;
+        let store = self.store.clone();
+        let next = {
+            let ops: &mut dyn ParkedReadOps = &mut *self;
+            step_parked_reads(&store, parked, ops)
+        };
+        self.pending_reads = next;
     }
 
     /// Deliver a parked read's final result and, when the reader priority
@@ -3632,91 +4008,32 @@ impl EngineState {
         size: u32,
         cached_before: &HashSet<i32>,
     ) -> TorrentResult<Vec<u8>> {
-        let mut result = Vec::with_capacity(size as usize);
-        let mut bytes_read = 0usize;
-        for piece_idx in start_piece..=end_piece {
-            let piece_key = PieceStore::piece_key(info_hash, piece_idx);
-            let piece_data = match self.store.read_piece(&piece_key) {
-                Ok(d) => d,
-                Err(_) => {
-                    // The piece file is gone but we reached read_from_disk
-                    // (fast path or piece-wait loop broke on `have_piece`
-                    // without checking disk). Return `PieceNotReady` rather
-                    // than silently skipping (a short-read EIO): the caller
-                    // sees a transient error and can retry, and the stale
-                    // bitmask is caught by the recheck guard next attempt.
-                    let piece_start = (piece_idx as u64) * piece_length;
-                    let piece_end_theoretical = piece_start + piece_length;
-                    if absolute_offset < piece_end_theoretical && end_offset > piece_start {
-                        return Err(TorrentError::PieceNotReady(format!(
-                            "Piece {} file missing from cache but overlaps \
-                             requested range (possible stale libtorrent state)",
-                            piece_idx
-                        )));
+        let store = &self.store;
+        let result = read_range_from_pieces(
+            start_piece,
+            end_piece,
+            piece_length,
+            num_pieces,
+            total_size,
+            absolute_offset,
+            end_offset,
+            size,
+            |piece_idx| {
+                let piece_key = PieceStore::piece_key(info_hash, piece_idx);
+                match store.read_piece(&piece_key) {
+                    Ok(data) => {
+                        // Count the access only for a record this read found in
+                        // place; a piece downloaded for this read begins its
+                        // count at zero.
+                        if cached_before.contains(&piece_idx) {
+                            store.record_piece_access(&piece_key);
+                        }
+                        Some(data)
                     }
-                    tracing::debug!("read_from_disk: piece {} not on disk", piece_idx);
-                    continue;
+                    Err(_) => None,
                 }
-            };
-            // Count the access only for a record this read found in place; a
-            // piece downloaded for this read begins its count at zero.
-            if cached_before.contains(&piece_idx) {
-                self.store.record_piece_access(&piece_key);
-            }
-            if piece_data.is_empty() {
-                let piece_start = (piece_idx as u64) * piece_length;
-                let piece_end_theoretical = piece_start + piece_length;
-                if absolute_offset < piece_end_theoretical && end_offset > piece_start {
-                    return Err(TorrentError::PieceNotReady(format!(
-                        "Piece {} data is empty but overlaps requested range",
-                        piece_idx
-                    )));
-                }
-                continue;
-            }
-            // verify the piece data length matches the expected
-            // piece size. A shorter file means the piece was read while
-            // libtorrent's write_piece was still writing blocks to it
-            // (the write-during-read race). The shared read lock should
-            // prevent this in normal operation, but this check is a safety
-            // net for edge cases (e.g. cache eviction + re-download).
-            let expected_piece_size =
-                PieceStore::expected_piece_size(piece_idx, piece_length, num_pieces, total_size);
-            if (piece_data.len() as u64) < expected_piece_size {
-                let piece_start = (piece_idx as u64) * piece_length;
-                let piece_end_theoretical = piece_start + piece_length;
-                if absolute_offset < piece_end_theoretical && end_offset > piece_start {
-                    return Err(TorrentError::PieceNotReady(format!(
-                        "Piece {} data is {} bytes, expected {} (possible \
-                         write-during-read race)",
-                        piece_idx,
-                        piece_data.len(),
-                        expected_piece_size
-                    )));
-                }
-                continue;
-            }
-            if let Some((local_start, local_end)) = Self::piece_chunk_bounds(
-                &piece_data,
-                piece_idx,
-                piece_length,
-                absolute_offset,
-                end_offset,
-            ) {
-                let chunk = &piece_data[local_start..local_end];
-                result.extend_from_slice(chunk);
-                bytes_read += chunk.len();
-                if bytes_read >= size as usize {
-                    break;
-                }
-            }
-        }
-        if size > 0 && bytes_read < size as usize {
-            return Err(TorrentError::PieceNotReady(format!(
-                "Short read: expected {} bytes, got {} bytes",
-                size, bytes_read
-            )));
-        }
+            },
+        )?;
         // Register every piece AFTER the whole range has been read.  A
         // per-piece register during the loop evicts the oldest cache entry on
         // each `add_piece`; on a warm read whose tail pieces are already
@@ -4034,25 +4351,234 @@ impl EngineState {
     }
 }
 
+/// Read one byte range from the on-disk pieces through a caller-supplied
+/// piece reader.
+///
+/// A piece the reader cannot supply at its expected size is `PieceNotReady`
+/// when it overlaps the requested range: the ordinary missing/short/I/O path
+/// keeps answering `EIO`, not a silent short read.  The published-prefix
+/// short read is a separate decision (`failed_piece_outcome`).
+fn read_range_from_pieces(
+    start_piece: i32,
+    end_piece: i32,
+    piece_length: u64,
+    num_pieces: i32,
+    total_size: u64,
+    absolute_offset: u64,
+    end_offset: u64,
+    size: u32,
+    mut read_piece: impl FnMut(i32) -> Option<Vec<u8>>,
+) -> TorrentResult<Vec<u8>> {
+    let mut result = Vec::with_capacity(size as usize);
+    for piece_idx in start_piece..=end_piece {
+        let expected =
+            PieceStore::expected_piece_size(piece_idx, piece_length, num_pieces, total_size);
+        let piece_data = match read_piece(piece_idx) {
+            Some(data) if (data.len() as u64) >= expected => data,
+            _ => {
+                let piece_start = (piece_idx as u64) * piece_length;
+                let piece_end = piece_start + piece_length;
+                if absolute_offset < piece_end && end_offset > piece_start {
+                    return Err(TorrentError::PieceNotReady(format!(
+                        "piece {} is not published; unavailable until a later publish succeeds",
+                        piece_idx
+                    )));
+                }
+                continue;
+            }
+        };
+        if let Some((local_start, local_end)) = EngineState::piece_chunk_bounds(
+            &piece_data,
+            piece_idx,
+            piece_length,
+            absolute_offset,
+            end_offset,
+        ) {
+            let chunk = &piece_data[local_start..local_end];
+            result.extend_from_slice(chunk);
+            if result.len() >= size as usize {
+                break;
+            }
+        }
+    }
+    if size > 0 && result.len() < size as usize {
+        return Err(TorrentError::PieceNotReady(format!(
+            "short read: expected {} bytes, got {} bytes",
+            size,
+            result.len()
+        )));
+    }
+    Ok(result)
+}
+
+/// The contiguous published bytes of `start_piece..=end_piece` inside the
+/// requested window, stopping at the first piece the reader cannot supply.
+///
+/// A hole before the failed piece ends the prefix there instead of failing the
+/// read: the ruling on C-5.5.4 (2026-12-12) makes the crossing read return the
+/// published run from its start up to the first unserviceable byte.
+fn published_prefix(
+    start_piece: i32,
+    end_piece: i32,
+    piece_length: u64,
+    absolute_offset: u64,
+    end_offset: u64,
+    mut read_piece: impl FnMut(i32) -> Option<Vec<u8>>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    if end_offset <= absolute_offset || end_piece < start_piece {
+        return out;
+    }
+    for piece_idx in start_piece..=end_piece {
+        let piece_start = (piece_idx as u64) * piece_length;
+        if piece_start >= end_offset {
+            break;
+        }
+        let Some(data) = read_piece(piece_idx) else {
+            break;
+        };
+        // A truncated piece is the first unserviceable byte: stopping here
+        // stops the prefix there instead of splicing its bytes to the next
+        // piece.
+        if data.len() < piece_length as usize {
+            break;
+        }
+        if let Some((local_start, local_end)) = EngineState::piece_chunk_bounds(
+            &data,
+            piece_idx,
+            piece_length,
+            absolute_offset,
+            end_offset,
+        ) {
+            out.extend_from_slice(&data[local_start..local_end]);
+        }
+        if (piece_idx as u64 + 1) * piece_length >= end_offset {
+            break;
+        }
+    }
+    out
+}
+
+/// Decide the read outcome for a piece whose publication already failed.
+///
+/// The ruling on C-5.5.4 (design `092dab68`) decides by where the read starts:
+/// a positive-length read that starts inside the failed piece is the piece
+/// error (`EIO`), and one that starts before it returns the contiguous
+/// published prefix (a short read), even when a hole precedes the failed piece.
+/// An empty prefix leaves the read parked (`None`) so C-4.2 can judge it once
+/// its first piece is serviceable; the result never depends on whether an
+/// earlier read consumed the failure record.
+/// Forget a recorded publication failure whose piece has since been published.
+///
+/// A later write that completes publishes the piece with one rename, so the
+/// final path then holds a regular file of exactly the piece's expected size.
+/// The failure record and the cache's incomplete registration describe a state
+/// the piece has left; a read that trusted them would stop at a piece that is
+/// already on disk, truncating a complete crossing read (C-5.5.4, C-5.5.5).
+///
+/// `None` means the record is not stale.  `Some(registered)` means the record
+/// was cleared and says whether the piece is also recorded complete — which
+/// drops its `.incomplete` registration.
+fn clear_stale_publish_failure_at(
+    store: &PieceStore,
+    info_hash: &str,
+    piece_idx: i32,
+    expected_size: u64,
+) -> Option<bool> {
+    if !store.is_published_piece(info_hash, piece_idx, expected_size) {
+        return None;
+    }
+    libtorrent_sys::fault::clear_piece_publish_failed(info_hash, piece_idx);
+    Some(matches!(
+        store.register_finished_piece(info_hash, piece_idx),
+        Ok(true)
+    ))
+}
+
+/// Whether a read can already hand over a non-empty published prefix, so it
+/// must not pay any recovery before answering (C-5.5.7).
+///
+/// A recorded failure inside the range answers with the contiguous published
+/// prefix when the request starts before it; that answer needs no re-check,
+/// rebuild, re-announce or re-demand of the failed piece.  A read that starts
+/// inside the failed piece (its answer is the piece error) or whose prefix is
+/// empty has nothing to deliver and still recovers.
+fn read_has_deliverable_prefix(
+    store: &PieceStore,
+    info_hash: &str,
+    start_piece: i32,
+    end_piece: i32,
+    piece_length: u64,
+    absolute_offset: u64,
+    end_offset: u64,
+) -> bool {
+    let Some(piece_idx) = (start_piece..=end_piece)
+        .find(|&piece| libtorrent_sys::fault::piece_publish_failed(info_hash, piece))
+    else {
+        return false;
+    };
+
+    matches!(
+        failed_piece_outcome(
+            start_piece,
+            piece_idx,
+            piece_length,
+            absolute_offset,
+            end_offset,
+            |index| store.read_piece(&PieceStore::piece_key(info_hash, index)).ok(),
+        ),
+        Some(Ok(prefix)) if !prefix.is_empty()
+    )
+}
+
+fn failed_piece_outcome(
+    start_piece: i32,
+    piece_idx: i32,
+    piece_length: u64,
+    absolute_offset: u64,
+    end_offset: u64,
+    mut read_piece: impl FnMut(i32) -> Option<Vec<u8>>,
+) -> Option<TorrentResult<Vec<u8>>> {
+    if absolute_offset >= (piece_idx as u64) * piece_length {
+        return Some(Err(TorrentError::PieceNotReady(format!(
+            "piece {} failed to publish; unavailable until a later publish succeeds",
+            piece_idx
+        ))));
+    }
+    let prefix = published_prefix(
+        start_piece,
+        piece_idx - 1,
+        piece_length,
+        absolute_offset,
+        end_offset,
+        &mut read_piece,
+    );
+    if prefix.is_empty() {
+        return None;
+    }
+    Some(Ok(prefix))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::PieceStore;
     use super::{
         advance_condition_since, advance_reader_demand, aggregate_waiting_reads,
         cache_stall_message, cache_stall_stderr_hint, classify_read_stall, discovery_window_advice,
-        join_thread_within, missing_piece_marks, no_peers_message, no_seeder_stderr_hint, no_seeder_wait,
-        partial_read_bounds, peer_discovery_window_secs, piece_wait_window_secs,
-        read_wait_budget_secs, reader_demand_is_live, should_publish_after_command,
-        settle_stalled_read, slow_swarm_stderr_hint, swarm_is_empty, ColdFlight,
-        DiscoveryWindowAdvice, DownloadEngine, NoSeederWait, ReadStallCause, SourcelessSwarm,
-        StalledOutcome, WaitingReads, NO_SEEDER_FAST_FAIL_SECS, READER_DEMAND_TTL,
-        SNAPSHOT_INTERVAL,
+        failed_piece_outcome, join_thread_within, missing_piece_marks, no_peers_message,
+        no_seeder_stderr_hint, no_seeder_wait, partial_read_bounds, peer_discovery_window_secs,
+        piece_wait_window_secs, published_prefix, read_range_from_pieces, read_wait_budget_secs,
+        reader_demand_is_live, settle_stalled_read, should_publish_after_command,
+        slow_swarm_stderr_hint, swarm_is_empty, ColdFlight, DiscoveryWindowAdvice, DownloadEngine,
+        NoSeederWait, ReadStallCause, SourcelessSwarm, StalledOutcome, WaitingReads,
+        NO_SEEDER_FAST_FAIL_SECS, READER_DEMAND_TTL, SNAPSHOT_INTERVAL,
     };
+    use crate::error::TorrentError;
+    use crate::infrastructure::cache::CacheManager;
     use crate::infrastructure::config::{
         TorrentfsConfig, DEFAULT_NO_SEEDER_READ_TIMEOUT_SECS, DEFAULT_PEER_DISCOVERY_WAIT_SECS,
         DEFAULT_READ_TIMEOUT_SECS, MAX_LOCAL_TIMEOUT_SECS,
     };
-    use crate::infrastructure::cache::CacheManager;
-    use super::PieceStore;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -4677,11 +5203,10 @@ mod tests {
             StalledOutcome::Empty(ReadStallCause::NoSeeder),
             "a failed prefix probe must not replace the no-seeder verdict"
         );
-        let errno: libc::c_int =
-            crate::domain::fs_error::FsError::from(crate::error::TorrentError::NoPeers(
-                "no seeder".to_string(),
-            ))
-            .into();
+        let errno: libc::c_int = crate::domain::fs_error::FsError::from(
+            crate::error::TorrentError::NoPeers("no seeder".to_string()),
+        )
+        .into();
         assert_eq!(errno, libc::ENODATA);
         assert_ne!(errno, libc::EIO);
     }
@@ -4995,6 +5520,7 @@ mod tests {
     /// alive while this reported `true` would unmount FUSE under a live
     /// engine, which is the defect the bound exists to prevent.
     #[test]
+    #[ignore = "creates a real libtorrent session; run in the non-coverage runtime lane"]
     fn shutdown_within_stops_an_idle_engine() {
         let cache_dir = tempfile::tempdir().expect("cache dir");
         let mut config = TorrentfsConfig::default_config();
@@ -5063,10 +5589,11 @@ mod tests {
         let last_key = PieceStore::piece_key(info_hash, last);
         assert!(!cache.lock().unwrap().has_piece(&last_key));
 
-        let missing =
-            missing_piece_marks(NUM_PIECES, |_| true, |piece| {
-                store.has_piece(info_hash, piece)
-            });
+        let missing = missing_piece_marks(
+            NUM_PIECES,
+            |_| true,
+            |piece| store.has_piece(info_hash, piece),
+        );
         assert_eq!(missing, vec![last], "resync must find the lost mark");
 
         // Applying the resync turns the final marker back on; `.stats` renders
@@ -5075,10 +5602,631 @@ mod tests {
             assert!(store.register_finished_piece(info_hash, *piece)?);
         }
         assert!(cache.lock().unwrap().has_piece(&last_key));
-        assert!(missing_piece_marks(NUM_PIECES, |_| true, |piece| {
-            store.has_piece(info_hash, piece)
-        })
+        assert!(missing_piece_marks(
+            NUM_PIECES,
+            |_| true,
+            |piece| { store.has_piece(info_hash, piece) }
+        )
         .is_empty());
         Ok(())
+    }
+
+    /// C-5.5.3 / AC-36 (isolation boundary): the storage's publish-failure
+    /// registry reports exactly the piece whose publish failed and clears it
+    /// again.  The real failure *delivery* from the C++ storage, and the
+    /// post-processing FUSE/peer observation, stay runtime criteria.
+    #[test]
+    fn publish_failure_registry__reports_and_clears_only_the_failed_piece() {
+        let hash = "8d969eef6ecad3c29a3a629280e686cff8ca2d3f";
+        let index = 7;
+        assert!(!libtorrent_sys::fault::piece_publish_failed(hash, index));
+        libtorrent_sys::fault::mark_piece_publish_failed(hash, index);
+        assert!(libtorrent_sys::fault::piece_publish_failed(hash, index));
+        assert!(
+            !libtorrent_sys::fault::piece_publish_failed(hash, index + 1),
+            "the failure must be scoped to its piece"
+        );
+        libtorrent_sys::fault::clear_piece_publish_failed(hash, index);
+        assert!(!libtorrent_sys::fault::piece_publish_failed(hash, index));
+    }
+    /// A truncated prefix piece ends the prefix at its first unserviceable
+    /// byte even when complete pieces follow it: the bytes are never spliced
+    /// across the truncation.
+    #[test]
+    fn published_prefix__stops_at_the_first_truncated_piece() {
+        let piece_length = 4u64;
+        let complete = vec![7u8; 4];
+        let truncated = vec![9u8; 2];
+        let pieces: Vec<Vec<u8>> = vec![complete.clone(), truncated, complete.clone()];
+        let prefix = published_prefix(0, 2, piece_length, 0, 12, |index| {
+            Some(pieces[index as usize].clone())
+        });
+        assert_eq!(
+            prefix, complete,
+            "the prefix must stop at the truncated piece, not cross it"
+        );
+    }
+
+    /// A read that can hand over a published prefix is answered before any
+    /// recovery: the parked loop must not clear errors, resume, re-announce or
+    /// re-demand the failed piece ahead of that short read, and the delivered
+    /// bytes are exactly the published prefix.  A read that starts inside the
+    /// failed piece or has an empty prefix has nothing to deliver and still
+    /// recovers.  No session is created; the production decision functions run
+    /// over a real cache tree.
+    #[test]
+    fn published_prefix__is_delivered_before_any_recovery() {
+        let temp_dir = tempfile::TempDir::new().expect("cache dir");
+        let cache = Arc::new(Mutex::new(
+            CacheManager::new(temp_dir.path(), 1024 * 1024).expect("cache"),
+        ));
+        let store = PieceStore::new(cache.clone());
+        let hash = "fedcba9876543210fedcba9876543210fedcba98";
+        let piece_length = 4096u64;
+        let first = vec![0x33u8; 4096];
+        let key = |index: i32| PieceStore::piece_key(hash, index);
+        let path = cache
+            .lock()
+            .expect("cache")
+            .ensure_piece_dir(&key(0))
+            .expect("piece path");
+        std::fs::write(&path, &first).expect("write piece");
+        cache
+            .lock()
+            .expect("cache")
+            .add_piece(&key(0), first.len() as u64)
+            .expect("publish piece");
+        store
+            .register_piece(hash, 0, piece_length)
+            .expect("register piece 0");
+        libtorrent_sys::fault::mark_piece_publish_failed(hash, 1);
+
+        // The crossing read has a published prefix to hand over, so the parked
+        // loop answers it without running the recovery first.
+        assert!(
+            super::read_has_deliverable_prefix(
+                &store,
+                hash,
+                0,
+                1,
+                piece_length,
+                0,
+                piece_length * 2
+            ),
+            "a crossing read must be answered from its published prefix first"
+        );
+        match failed_piece_outcome(0, 1, piece_length, 0, piece_length * 2, |index| {
+            store.read_piece(&key(index)).ok()
+        }) {
+            Some(Ok(bytes)) => assert_eq!(bytes, first, "the short read must be the exact prefix"),
+            other => panic!("expected the published prefix, got {other:?}"),
+        }
+
+        // A read that starts inside the failed piece answers the piece error
+        // and has no prefix to deliver.
+        assert!(
+            !super::read_has_deliverable_prefix(
+                &store,
+                hash,
+                1,
+                1,
+                piece_length,
+                piece_length,
+                piece_length * 2
+            ),
+            "a read inside the failed piece has no prefix to deliver"
+        );
+
+        // A genuinely empty prefix: the failed piece is ahead of the request and
+        // nothing before it is published.  The answer is `None` (the bounded
+        // wait), not the piece error, and nothing is deliverable.
+        let empty_dir = tempfile::TempDir::new().expect("cache dir");
+        let empty_cache = Arc::new(Mutex::new(
+            CacheManager::new(empty_dir.path(), 1024 * 1024).expect("cache"),
+        ));
+        let empty_store = PieceStore::new(empty_cache);
+        let empty_hash = "00112233445566778899aabbccddeeff00112233";
+        libtorrent_sys::fault::mark_piece_publish_failed(empty_hash, 1);
+        match failed_piece_outcome(0, 1, piece_length, 0, piece_length * 2, |index| {
+            empty_store
+                .read_piece(&PieceStore::piece_key(empty_hash, index))
+                .ok()
+        }) {
+            None => {}
+            other => panic!(
+                "an unpublished prefix must be the bounded wait, not the piece error, got {other:?}"
+            ),
+        }
+        assert!(
+            !super::read_has_deliverable_prefix(
+                &empty_store,
+                empty_hash,
+                0,
+                1,
+                piece_length,
+                0,
+                piece_length * 2
+            ),
+            "an empty prefix must fall through to the bounded wait"
+        );
+        libtorrent_sys::fault::clear_piece_publish_failed(empty_hash, 1);
+        libtorrent_sys::fault::clear_piece_publish_failed(hash, 1);
+    }
+
+    /// The parked-read loop is the real control flow of `poll_pending_reads`:
+    /// a read that can hand over a published prefix is answered before any
+    /// recovery (poll, then finish), while a read with nothing to deliver —
+    /// a genuinely empty prefix, where the failed piece is ahead of the request
+    /// and nothing before it is published, or the piece error from inside the
+    /// failed piece — recovers first (recover, then poll).  Reverting the
+    /// ordering to "recover unconditionally first" fails this test.  A recorder
+    /// stands in for the engine, so no session is created.
+    #[test]
+    fn parked_reads__answer_a_prefix_before_recovering() {
+        use super::{step_parked_reads, ParkedReadOps, PendingRead, ReadPhase};
+        use crate::infrastructure::download::types::{TorrentState, TorrentStatus};
+        use crate::infrastructure::metadata::TorrentInfo;
+        use std::collections::HashSet;
+        use std::sync::mpsc::sync_channel;
+
+        struct Recorder {
+            calls: Vec<String>,
+        }
+
+        impl ParkedReadOps for Recorder {
+            fn poll(
+                &mut self,
+                read: &mut PendingRead,
+            ) -> Option<crate::error::TorrentResult<Vec<u8>>> {
+                self.calls.push(format!("poll:{}", read.info_hash));
+                Some(Err(TorrentError::PieceNotReady("answered".to_string())))
+            }
+
+            fn finish(
+                &mut self,
+                read: &PendingRead,
+                _result: crate::error::TorrentResult<Vec<u8>>,
+            ) {
+                self.calls.push(format!("finish:{}", read.info_hash));
+            }
+
+            fn recover(&mut self, read: &PendingRead) {
+                self.calls.push(format!("recover:{}", read.info_hash));
+            }
+        }
+
+        let piece_length = 16_384u64;
+        let mut torrent = Vec::new();
+        torrent.push(b'd');
+        torrent.extend_from_slice(b"4:infod");
+        torrent.extend_from_slice(b"6:lengthi32768e");
+        torrent.extend_from_slice(b"4:name5:multi");
+        torrent.extend_from_slice(b"12:piece lengthi16384e");
+        torrent.extend_from_slice(b"6:pieces40:");
+        torrent.extend_from_slice(&[0u8; 40]);
+        torrent.extend_from_slice(b"ee");
+        let info = Arc::new(TorrentInfo::from_bytes(torrent).expect("two-piece torrent parses"));
+
+        let make_store = || -> (tempfile::TempDir, PieceStore) {
+            let dir = tempfile::TempDir::new().expect("cache dir");
+            let cache = Arc::new(Mutex::new(
+                CacheManager::new(dir.path(), 1024 * 1024).expect("cache"),
+            ));
+            (dir, PieceStore::new(cache))
+        };
+        let publish = |store: &PieceStore, hash: &str, index: i32, bytes: &[u8]| {
+            let path = store
+                .cache_manager()
+                .lock()
+                .expect("cache")
+                .ensure_piece_dir(&PieceStore::piece_key(hash, index))
+                .expect("piece path");
+            std::fs::write(&path, bytes).expect("write piece");
+            store
+                .cache_manager()
+                .lock()
+                .expect("cache")
+                .add_piece(&PieceStore::piece_key(hash, index), bytes.len() as u64)
+                .expect("publish piece");
+            let _ = store.register_piece(hash, index, bytes.len() as u64);
+        };
+
+        let parked = |hash: &str,
+                      start_piece: i32,
+                      end_piece: i32,
+                      absolute_offset: u64,
+                      end_offset: u64|
+         -> PendingRead {
+            let (reply, _rx) = sync_channel(1);
+            let now = Instant::now();
+            PendingRead {
+                info: info.clone(),
+                file_index: 0,
+                offset: absolute_offset,
+                size: (end_offset - absolute_offset) as u32,
+                info_hash: hash.to_string(),
+                piece_length,
+                num_pieces: 2,
+                total_size: piece_length * 2,
+                absolute_offset,
+                end_offset,
+                start_piece,
+                end_piece,
+                cached_pieces: HashSet::new(),
+                current_piece: start_piece,
+                reply,
+                phase: ReadPhase::PieceWait,
+                phase_start: now,
+                phase_deadline: now + Duration::from_secs(60),
+                status: TorrentStatus {
+                    state: TorrentState::Downloading,
+                    progress: 0.0,
+                    total_done: 0,
+                    total: piece_length * 2,
+                    download_rate: 0,
+                    upload_rate: 0,
+                    total_download: 0,
+                    total_upload: 0,
+                    num_peers: 0,
+                    num_seeds: 0,
+                },
+                is_peer_wait_exhausted: false,
+                has_seeder: false,
+                piece_wait_start: now,
+                peer_wait_elapsed: Duration::ZERO,
+                stale_blockers: Vec::new(),
+                saw_checking: false,
+                reader_id: None,
+                waiting_since: now,
+                settle_kick_at: now,
+                settle_rebased: false,
+                stale_publish_recheck_done: false,
+            }
+        };
+
+        // A published prefix: poll and finish, no recovery.
+        let prefix_hash = "1111222233334444555566667777888899990000";
+        let (_prefix_dir, prefix_store) = make_store();
+        publish(&prefix_store, prefix_hash, 0, &vec![0x44u8; 16_384]);
+        libtorrent_sys::fault::mark_piece_publish_failed(prefix_hash, 1);
+        let mut ops = Recorder { calls: Vec::new() };
+        let remaining = step_parked_reads(
+            &prefix_store,
+            vec![parked(prefix_hash, 0, 1, 0, piece_length * 2)],
+            &mut ops,
+        );
+        assert_eq!(
+            ops.calls,
+            vec![
+                format!("poll:{prefix_hash}"),
+                format!("finish:{prefix_hash}")
+            ],
+            "a read with a published prefix must be answered before any recovery"
+        );
+        assert!(
+            remaining.is_empty(),
+            "an answered read is finished, not re-parked"
+        );
+        libtorrent_sys::fault::clear_piece_publish_failed(prefix_hash, 1);
+
+        // A genuinely empty prefix: recover first, then poll.
+        let empty_hash = "0000999988887777666655554444333322221111";
+        let (_empty_dir, empty_store) = make_store();
+        libtorrent_sys::fault::mark_piece_publish_failed(empty_hash, 1);
+        let mut ops = Recorder { calls: Vec::new() };
+        step_parked_reads(
+            &empty_store,
+            vec![parked(empty_hash, 0, 1, 0, piece_length * 2)],
+            &mut ops,
+        );
+        assert_eq!(
+            ops.calls,
+            vec![
+                format!("recover:{empty_hash}"),
+                format!("poll:{empty_hash}"),
+                format!("finish:{empty_hash}")
+            ],
+            "an empty prefix must recover before the read is polled"
+        );
+
+        // The piece error from inside the failed piece: recover first, then poll.
+        let mut ops = Recorder { calls: Vec::new() };
+        step_parked_reads(
+            &empty_store,
+            vec![parked(empty_hash, 1, 1, piece_length, piece_length * 2)],
+            &mut ops,
+        );
+        assert_eq!(
+            ops.calls,
+            vec![
+                format!("recover:{empty_hash}"),
+                format!("poll:{empty_hash}"),
+                format!("finish:{empty_hash}")
+            ],
+            "a read inside the failed piece must recover before it is polled"
+        );
+        libtorrent_sys::fault::clear_piece_publish_failed(empty_hash, 1);
+    }
+
+    /// A record whose piece has since been published must not truncate a
+    /// crossing read: the final file is the evidence the failure is over, so
+    /// the record and the incomplete registration are dropped before the range
+    /// is judged, and the read still returns every byte of the range.  The
+    /// production decision functions run over a real cache tree; no session is
+    /// created.
+    #[test]
+    fn stale_publish_record__a_republished_piece_does_not_truncate_a_crossing_read() {
+        let temp_dir = tempfile::TempDir::new().expect("cache dir");
+        let cache = Arc::new(Mutex::new(
+            CacheManager::new(temp_dir.path(), 1024 * 1024).expect("cache"),
+        ));
+        let store = PieceStore::new(cache.clone());
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let piece_length = 4096u64;
+        let first = vec![0x11u8; 4096];
+        let second = vec![0x22u8; 4096];
+        let key = |index: i32| PieceStore::piece_key(hash, index);
+        let publish = |index: i32, bytes: &[u8]| {
+            let path = cache
+                .lock()
+                .expect("cache")
+                .ensure_piece_dir(&key(index))
+                .expect("piece path");
+            std::fs::write(&path, bytes).expect("write piece");
+            cache
+                .lock()
+                .expect("cache")
+                .add_piece(&key(index), bytes.len() as u64)
+                .expect("publish piece");
+        };
+        publish(0, &first);
+        publish(1, &second);
+        store
+            .register_piece(hash, 0, piece_length as u64)
+            .expect("register piece 0");
+        store
+            .register_incomplete_piece(hash, 1)
+            .expect("register the stale incomplete piece 1");
+        libtorrent_sys::fault::mark_piece_publish_failed(hash, 1);
+
+        // The unresolved record alone clips the crossing read to the first
+        // piece: this is the regression the sweep removes.
+        let clipped = failed_piece_outcome(0, 1, piece_length, 0, piece_length * 2, |index| {
+            store.read_piece(&key(index)).ok()
+        });
+        match clipped {
+            Some(Ok(bytes)) => assert_eq!(
+                bytes, first,
+                "the stale record alone would clip the crossing read"
+            ),
+            other => panic!("expected the clipped prefix, got {other:?}"),
+        }
+
+        assert_eq!(
+            super::clear_stale_publish_failure_at(&store, hash, 1, piece_length),
+            Some(true),
+            "the published final file must clear the stale record"
+        );
+        assert!(
+            !libtorrent_sys::fault::piece_publish_failed(hash, 1),
+            "the stale record must be gone"
+        );
+        assert!(
+            store.is_piece_complete(hash, 1),
+            "the republished piece is complete in the cache"
+        );
+        let mut full = first.clone();
+        full.extend_from_slice(&second);
+        let crossing = read_range_from_pieces(
+            0,
+            1,
+            piece_length,
+            2,
+            piece_length * 2,
+            0,
+            piece_length * 2,
+            (piece_length * 2) as u32,
+            |index| store.read_piece(&key(index)).ok(),
+        )
+        .expect("the crossing read must serve from disk");
+        assert_eq!(
+            crossing, full,
+            "the crossing read must return every byte, not stop at the stale record"
+        );
+    }
+
+    /// AC-37 isolation boundary: the same fixture first observes the two-piece
+    /// range available, then consumes a publication failure and checks the
+    /// production decision.  The failed piece is unavailable (positive-length
+    /// `EIO`), its completion is not restored, and one request that starts two
+    /// bytes before the piece boundary returns exactly the published prefix.
+    /// The piece reader is a fake over a real cache tree; no session is
+    /// created.  The ruling on C-5.5.4 (design `092dab68`) decides by where
+    /// the read starts, so the same fixture checks the crossing prefix, the
+    /// in-piece error and the hole-before-the-failure short read.
+    #[test]
+    fn failed_piece_read__serves_the_published_prefix_and_eio_on_the_failed_piece() {
+        let temp_dir = tempfile::TempDir::new().expect("cache dir");
+        let cache = Arc::new(Mutex::new(
+            CacheManager::new(temp_dir.path(), 1024 * 1024).expect("cache"),
+        ));
+        let store = PieceStore::new(cache.clone());
+        let hash = "abcdef0123456789abcdef0123456789abcdef01";
+        let piece_length = 16u64;
+        let first: Vec<u8> = (0..16u8).collect();
+        let second: Vec<u8> = (16..32u8).collect();
+        let key = |index: i32| PieceStore::piece_key(hash, index);
+        let publish = |index: i32, bytes: &[u8]| {
+            let path = cache
+                .lock()
+                .expect("cache")
+                .ensure_piece_dir(&key(index))
+                .expect("piece path");
+            std::fs::write(&path, bytes).expect("write piece");
+            cache
+                .lock()
+                .expect("cache")
+                .add_piece(&key(index), bytes.len() as u64)
+                .expect("publish piece");
+        };
+        publish(0, &first);
+        publish(1, &second);
+
+        // The same fixture first observes the cross-piece range as available.
+        let full = read_range_from_pieces(0, 1, piece_length, 2, 32, 14, 18, 4, |index| {
+            store.read_piece(&key(index)).ok()
+        })
+        .expect("the published range is serviceable");
+        let mut expected = first[14..16].to_vec();
+        expected.extend_from_slice(&second[..2]);
+        assert_eq!(full, expected);
+
+        // A failed publish leaves no final piece behind: the piece is no longer
+        // complete before a re-publish.
+        cache
+            .lock()
+            .expect("cache")
+            .delete_piece(&key(1))
+            .expect("removed the unpublished piece");
+        assert!(
+            !store.is_piece_complete(hash, 1),
+            "the failed piece must not be complete before a re-publish"
+        );
+
+        // A request that starts in the published prefix and crosses into the
+        // failed piece returns exactly the prefix bytes, even with the failure
+        // record gone: the answer follows the request start, not the record.
+        let prefix = failed_piece_outcome(0, 1, piece_length, 14, 18, |index| {
+            store.read_piece(&key(index)).ok()
+        })
+        .expect("a crossing read is answered")
+        .expect("the published prefix is serviceable");
+        assert_eq!(prefix, &first[14..16]);
+
+        // A positive-length read that starts inside the failed piece is EIO.
+        let err = failed_piece_outcome(1, 1, piece_length, 16, 20, |index| {
+            store.read_piece(&key(index)).ok()
+        })
+        .expect("a read inside the failed piece is answered")
+        .expect_err("the failed piece must not be served");
+        assert!(
+            matches!(err, TorrentError::PieceNotReady(_)),
+            "the failed piece must answer EIO, got {err:?}"
+        );
+
+        // A hole before the failed piece ends the short read there instead of
+        // failing the whole request (the ruling's "首个不可服务字节").
+        let hole = failed_piece_outcome(0, 2, piece_length, 0, 40, |index| {
+            store.read_piece(&key(index)).ok()
+        })
+        .expect("a crossing read over a hole is answered")
+        .expect("the published prefix before the hole is serviceable");
+        assert_eq!(hole, &first[..]);
+
+        // An empty prefix is not a piece error: the read stays parked so C-4.2
+        // can judge it once its first piece is published.
+        assert!(
+            failed_piece_outcome(1, 2, piece_length, 16, 40, |index| {
+                store.read_piece(&key(index)).ok()
+            })
+            .is_none(),
+            "an unserviceable start must leave the read parked, not answer EIO"
+        );
+
+        // An ordinary missing piece of an ordinary range stays PieceNotReady:
+        // the prefix short read belongs to the publication-failure decision.
+        let err = read_range_from_pieces(0, 1, piece_length, 2, 32, 14, 18, 4, |index| {
+            store.read_piece(&key(index)).ok()
+        })
+        .expect_err("a missing piece in the range must stay PieceNotReady");
+        assert!(matches!(err, TorrentError::PieceNotReady(_)));
+    }
+
+    /// AC-36 isolation boundary: the private test ABI drives the production
+    /// `PieceStorage::write_block`/`finish_piece` path over a real cache tree.
+    /// Each injected failure must fail the completion, leave no final piece and
+    /// no `.incomplete` marker, and leave the production read predicate
+    /// non-hit.  No libtorrent session is created.
+    #[test]
+    fn publish_failure__leaves_no_final_piece_or_marker() {
+        use std::ffi::{c_char, c_void, CString};
+
+        extern "C" {
+            fn lt_test_piece_storage_create(
+                base_path: *const c_char,
+                info_hash_hex: *const c_char,
+                torrent_bytes: *const c_char,
+                len: i32,
+            ) -> *mut c_void;
+            fn lt_test_piece_storage_write_block(
+                storage: *mut c_void,
+                piece: i32,
+                offset: i32,
+                buf: *const c_char,
+                size: i32,
+            ) -> i32;
+            fn lt_test_piece_storage_destroy(storage: *mut c_void);
+        }
+
+        let dir = tempfile::TempDir::new().expect("cache dir");
+        let hash = "abcdef0123456789abcdef0123456789abcdef01";
+        let base = CString::new(dir.path().to_str().expect("utf-8 temp path")).expect("no NUL");
+        let hash_c = CString::new(hash).expect("no NUL");
+        let mut torrent = Vec::new();
+        torrent.push(b'd');
+        torrent.extend_from_slice(b"4:infod");
+        torrent.extend_from_slice(b"6:lengthi16e");
+        torrent.extend_from_slice(b"4:name3:foo");
+        torrent.extend_from_slice(b"12:piece lengthi16384e");
+        torrent.extend_from_slice(b"6:pieces20:");
+        torrent.extend_from_slice(&[0u8; 20]);
+        torrent.extend_from_slice(b"ee");
+        let block = [0u8; 16];
+        let piece_path = dir.path().join(hash).join(format!("{hash}:piece:0"));
+        let marker_path = dir
+            .path()
+            .join(hash)
+            .join(format!("{hash}:piece:0.incomplete"));
+
+        for kind in [
+            libtorrent_sys::fault::WRITE,
+            libtorrent_sys::fault::FSYNC,
+            libtorrent_sys::fault::RENAME,
+        ] {
+            let storage = unsafe {
+                lt_test_piece_storage_create(
+                    base.as_ptr(),
+                    hash_c.as_ptr(),
+                    torrent.as_ptr() as *const c_char,
+                    torrent.len() as i32,
+                )
+            };
+            assert!(!storage.is_null(), "test storage must build");
+            libtorrent_sys::fault::inject(hash, kind);
+            let ok = unsafe {
+                lt_test_piece_storage_write_block(
+                    storage,
+                    0,
+                    0,
+                    block.as_ptr() as *const c_char,
+                    block.len() as i32,
+                )
+            };
+            assert_eq!(ok, 0, "failure kind {kind} must fail the completion");
+            assert!(
+                !piece_path.is_file(),
+                "kind {kind} left a final piece behind"
+            );
+            assert!(
+                !marker_path.exists(),
+                "kind {kind} left an .incomplete marker"
+            );
+            assert!(
+                libtorrent_sys::fault::piece_publish_failed(hash, 0),
+                "kind {kind} must record the failure for the read path"
+            );
+            libtorrent_sys::fault::clear_piece_publish_failed(hash, 0);
+            unsafe { lt_test_piece_storage_destroy(storage) };
+        }
     }
 }
