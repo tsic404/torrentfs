@@ -835,3 +835,241 @@ fn fuse_read_after_a_late_seeder_and_a_blocked_publish__serves_on_the_same_mount
 
     download.shutdown();
 }
+
+/// Issue one read per poll until the piece's blocked publish has failed and
+/// its failure record is visible to the read path.
+///
+/// A read is what drives the download and therefore the publish, so the loop
+/// has to issue reads instead of sleeping on the daemon.
+fn read_until_publish_failure_recorded(
+    svc: &mut FsService,
+    ino: u64,
+    offset: u64,
+    size: u32,
+    info_hash_hex: &str,
+    piece: i32,
+) {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while !libtorrent_sys::fault::piece_publish_failed(info_hash_hex, piece) {
+        assert!(
+            Instant::now() < deadline,
+            "the blocked publish never failed: piece {piece} has no failure record"
+        );
+        let _ = fuse_read(svc, ino, offset, size);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[allow(non_snake_case)]
+#[test]
+fn same_mount_retry__publishes_the_failed_piece_once_the_blocker_is_removed() {
+    let _guard = acquire_session_lock();
+    let tracker = MiniTracker::start();
+    let (torrent_data, content) =
+        build_multipiece_torrent_pieces(&tracker.announce_url(), TORRENT_NAME, PIECE_COUNT);
+    let info = TorrentInfo::from_bytes(torrent_data.clone()).expect("parse torrent");
+    let info_hash = info.info_hash().expect("info hash");
+    let info_hash_hex = hex::encode(info_hash);
+    reset_publish_failures(&info_hash_hex);
+    let piece_len = info.piece_length() as u64;
+    let config = quiet_config();
+
+    let cache = tempfile::TempDir::new().expect("cache root");
+    // The first piece is blocked before anything is downloaded: the read
+    // starts inside it, so its answer is the piece error (C-5.5.7) and the
+    // retry that follows is a fresh demand for the same piece (C-5.5.5).
+    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
+    let published = piece_dir.join(format!("{info_hash_hex}:piece:0"));
+    let _ = std::fs::remove_file(&published);
+    std::fs::create_dir_all(&published).expect("block the first publish path");
+
+    let mut svc = FsService::new_with_db_and_cache(
+        Database::open_in_memory().expect("in-memory db"),
+        cache.path().to_path_buf(),
+        &config,
+    );
+    let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
+    svc.write(created.attr.ino, 0, &torrent_data)
+        .expect("write torrent bytes");
+    svc.flush(created.attr.ino).expect("flush torrent");
+    svc.release(created.fh).expect("release torrent");
+    wait_persisted(&svc);
+    let file_ino = wait_for_data_file(&mut svc, TORRENT_NAME);
+    let download = svc
+        .download_service
+        .clone()
+        .expect("the service must own a download engine");
+
+    let seed_dir = tempfile::TempDir::new().expect("seed dir");
+    std::fs::write(seed_dir.path().join(TORRENT_NAME), &content).expect("seed file");
+    let mut seeder = Session::new(&config).expect("seeder session");
+    let seed_handle = seeder
+        .add_torrent(&info, seed_dir.path())
+        .expect("add torrent to seeder");
+    assert!(
+        wait_until(Duration::from_secs(30), || seed_handle.have_piece(0)),
+        "the seeder never verified the fixture"
+    );
+    seed_handle.force_reannounce();
+    assert!(
+        wait_until(Duration::from_secs(10), || tracker.peer_count(&info_hash)
+            > 0),
+        "the seeder never registered with the tracker"
+    );
+    assert!(
+        wait_until(SEEDER_CONNECT_WAIT, || download
+            .try_query_torrent_status(&info_hash_hex)
+            .is_some_and(|s| s.num_peers > 0 || s.num_seeds > 0)),
+        "the daemon never connected to the seeder"
+    );
+
+    // The download lands and its publish fails on the blocked path: the read
+    // that needed it is answered with the piece error.
+    read_until_publish_failure_recorded(&mut svc, file_ino, 0, piece_len as u32, &info_hash_hex, 0);
+    let error = fuse_read(&mut svc, file_ino, 0, piece_len as u32)
+        .expect_err("a piece whose publication failed cannot be served");
+    assert_eq!(
+        errno(error),
+        libc::EIO,
+        "a recorded publication failure answers the piece error"
+    );
+    // A second read while the path is still blocked is answered the same way:
+    // this is the demand the AC-38 retry extends (a later read, same mount).
+    let error = fuse_read(&mut svc, file_ino, 0, piece_len as u32)
+        .expect_err("the blocked piece must not be served");
+    assert_eq!(errno(error), libc::EIO);
+
+    // Restore the publish condition. Nothing is remounted or restarted, and
+    // the swarm is healthy when the retry arrives.
+    std::fs::remove_dir_all(&published).expect("unblock the publish path");
+    assert!(
+        wait_until(SEEDER_CONNECT_WAIT, || download
+            .try_query_torrent_status(&info_hash_hex)
+            .is_some_and(|s| s.num_peers > 0 || s.num_seeds > 0)),
+        "the swarm never came back after the failure"
+    );
+    wait_for_republish(&mut svc, file_ino, 0, piece_len as u32, &published);
+    let bytes = fuse_read(&mut svc, file_ino, 0, piece_len as u32)
+        .expect("the same-mount retry must serve the piece");
+    assert_eq!(
+        bytes,
+        &content[..piece_len as usize],
+        "the recovered read must carry the seeded bytes"
+    );
+    assert!(
+        published.is_file(),
+        "the retry read did not publish the piece"
+    );
+    assert!(
+        !libtorrent_sys::fault::piece_publish_failed(&info_hash_hex, 0),
+        "a successful publish must leave no failure record"
+    );
+
+    download.shutdown();
+}
+
+#[allow(non_snake_case)]
+#[test]
+fn rebuilt_handle_after_a_publish_failure__re_demands_the_piece_on_the_same_mount() {
+    let _guard = acquire_session_lock();
+    let tracker = MiniTracker::start();
+    let (torrent_data, content) =
+        build_multipiece_torrent_pieces(&tracker.announce_url(), TORRENT_NAME, PIECE_COUNT);
+    let info = TorrentInfo::from_bytes(torrent_data.clone()).expect("parse torrent");
+    let info_hash = info.info_hash().expect("info hash");
+    let info_hash_hex = hex::encode(info_hash);
+    reset_publish_failures(&info_hash_hex);
+    let piece_len = info.piece_length() as u64;
+    let config = quiet_config();
+
+    let cache = tempfile::TempDir::new().expect("cache root");
+    let piece_dir = cache.path().join("pieces").join(&info_hash_hex);
+    let published = piece_dir.join(format!("{info_hash_hex}:piece:0"));
+    let _ = std::fs::remove_file(&published);
+    std::fs::create_dir_all(&published).expect("block the first publish path");
+
+    let mut svc = FsService::new_with_db_and_cache(
+        Database::open_in_memory().expect("in-memory db"),
+        cache.path().to_path_buf(),
+        &config,
+    );
+    let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
+    svc.write(created.attr.ino, 0, &torrent_data)
+        .expect("write torrent bytes");
+    svc.flush(created.attr.ino).expect("flush torrent");
+    svc.release(created.fh).expect("release torrent");
+    wait_persisted(&svc);
+    let file_ino = wait_for_data_file(&mut svc, TORRENT_NAME);
+    let download = svc
+        .download_service
+        .clone()
+        .expect("the service must own a download engine");
+
+    let seed_dir = tempfile::TempDir::new().expect("seed dir");
+    std::fs::write(seed_dir.path().join(TORRENT_NAME), &content).expect("seed file");
+    let mut seeder = Session::new(&config).expect("seeder session");
+    let seed_handle = seeder
+        .add_torrent(&info, seed_dir.path())
+        .expect("add torrent to seeder");
+    assert!(
+        wait_until(Duration::from_secs(30), || seed_handle.have_piece(0)),
+        "the seeder never verified the fixture"
+    );
+    seed_handle.force_reannounce();
+    assert!(
+        wait_until(Duration::from_secs(10), || tracker.peer_count(&info_hash)
+            > 0),
+        "the seeder never registered with the tracker"
+    );
+    assert!(
+        wait_until(SEEDER_CONNECT_WAIT, || download
+            .try_query_torrent_status(&info_hash_hex)
+            .is_some_and(|s| s.num_peers > 0 || s.num_seeds > 0)),
+        "the daemon never connected to the seeder"
+    );
+
+    // A real blocked publish leaves the failure record behind.
+    read_until_publish_failure_recorded(&mut svc, file_ino, 0, piece_len as u32, &info_hash_hex, 0);
+
+    // Pin the order the rebuild relies on: a same-mount read must meet the
+    // recorded failure on the *old* handle and answer the piece error before
+    // the handle is parked.  Without this assertion the test would still pass
+    // if the read raced the pause and nothing had consumed the record yet.
+    let error = fuse_read(&mut svc, file_ino, 0, piece_len as u32)
+        .expect_err("a recorded publication failure cannot be served");
+    assert_eq!(
+        errno(error),
+        libc::EIO,
+        "a recorded publication failure answers the piece error"
+    );
+
+    // The disk error pauses the torrent, and the next read replaces the handle
+    // (`rebuild_paused_handle`).  A handle rebuilt after a failure is re-added
+    // in upload_mode with every piece priority zeroed, and the read that meets
+    // the failure record answers before the reader gradient path clears that
+    // flag.  Stage exactly that pause: this is the state TC-uat-5 F retried in.
+    download
+        .pause_torrent_for_test(&info_hash_hex)
+        .expect("pause the handle");
+
+    // Restore the publish condition, then retry on the same mount.
+    std::fs::remove_dir_all(&published).expect("unblock the publish path");
+    wait_for_republish(&mut svc, file_ino, 0, piece_len as u32, &published);
+    let bytes = fuse_read(&mut svc, file_ino, 0, piece_len as u32)
+        .expect("the same-mount retry must serve the piece after the rebuilt handle re-demands it");
+    assert_eq!(
+        bytes,
+        &content[..piece_len as usize],
+        "the recovered read must carry the seeded bytes"
+    );
+    assert!(
+        published.is_file(),
+        "the retry read did not publish the piece"
+    );
+    assert!(
+        !libtorrent_sys::fault::piece_publish_failed(&info_hash_hex, 0),
+        "a successful publish must leave no failure record"
+    );
+
+    download.shutdown();
+}

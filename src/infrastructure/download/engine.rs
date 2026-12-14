@@ -241,11 +241,11 @@ struct EngineState {
     /// recovery after a publication failure announces once, not on every
     /// retry read, and a cleared failure record starts a new epoch.
     publish_failure_reannounced: HashSet<String>,
-    /// Per-info_hash "the failure record already revoked the piece's
-    /// completion and asked for it again" marks.  One revocation and one
-    /// re-demand per record, cleared with the record: repeating either on
-    /// every poll would re-request a piece that fails again on every attempt.
-    publish_failure_rebuilt: HashSet<String>,
+    /// Last `force_recheck` a publication-failure recovery issued, so a read
+    /// that meets the same record keeps re-demanding the piece without
+    /// re-hashing the torrent on every attempt.  A still-set libtorrent
+    /// have-bit is what stops it from fetching the piece again (C-5.5.4).
+    publish_failure_recheck_at: HashMap<String, Instant>,
     /// Last tracker announce made while recovering a publish failure, so the
     /// recovery re-probes the swarm on a bounded cadence instead of once or on
     /// every poll.
@@ -421,7 +421,7 @@ impl DownloadEngine {
                     reader_demand_until: None,
                     slow_swarm_since: HashMap::new(),
                     publish_failure_reannounced: HashSet::new(),
-                    publish_failure_rebuilt: HashSet::new(),
+                    publish_failure_recheck_at: HashMap::new(),
                     publish_failure_reannounce_at: HashMap::new(),
                     publish_failure_rebuild_at: HashMap::new(),
                     publish_failure_rebuild_count: HashMap::new(),
@@ -810,9 +810,10 @@ const UPLOAD_MODE_FLAG: u64 = 1 << 1;
 const FOLLOW_UP_REANNOUNCE: Duration = Duration::from_secs(1);
 
 /// Cadence for replacing the handle while a recorded publish failure leaves the
-/// torrent running with no peer.  A read drives it (C-5.5.5), and one rebuild
-/// per window avoids re-adding the torrent on every poll.
-const FOLLOW_UP_REBUILD: Duration = Duration::from_secs(2);
+/// torrent running with no peer.  A read drives it (C-5.5.5), and the window is
+/// wide enough for the fresh handle to re-announce and connect: replacing it
+/// again before that cancels the reconnect and the piece is never fetched.
+const FOLLOW_UP_REBUILD: Duration = Duration::from_secs(10);
 
 /// Rebuilds allowed per failure record.
 const MAX_FAILURE_REBUILDS: u32 = 3;
@@ -2132,7 +2133,7 @@ impl EngineState {
         self.sourceless.remove(info_hash);
         self.publish_failure_epoch.remove(info_hash);
         self.publish_failure_reannounced.remove(info_hash);
-        self.publish_failure_rebuilt.remove(info_hash);
+        self.publish_failure_recheck_at.remove(info_hash);
         self.publish_failure_reannounce_at.remove(info_hash);
         Ok(())
     }
@@ -2308,16 +2309,12 @@ impl EngineState {
         for piece_idx in prepared.start_piece..=prepared.end_piece {
             if libtorrent_sys::fault::piece_publish_failed(&prepared.info_hash, piece_idx) {
                 if let Some(expected) = prepared.info.piece_size(piece_idx) {
-                    if clear_stale_publish_failure_at(
+                    let _ = clear_stale_publish_failure_at(
                         &self.store,
                         &prepared.info_hash,
                         piece_idx,
                         expected,
-                    )
-                    .is_some()
-                    {
-                        self.publish_failure_rebuilt.remove(&prepared.info_hash);
-                    }
+                    );
                 }
             }
         }
@@ -2412,12 +2409,24 @@ impl EngineState {
         info_hash: &str,
         info: &Arc<TorrentInfo>,
     ) -> TorrentResult<()> {
-        if self
-            .handles
-            .get(info_hash)
-            .is_some_and(|handle| handle.is_paused())
-            || self.publish_failure_epoch.contains_key(info_hash)
-        {
+        let (paused, settling) = match self.handles.get(info_hash) {
+            Some(handle) => (
+                handle.is_paused(),
+                handle
+                    .status()
+                    .map(|status| is_settling_state(status.state))
+                    .unwrap_or(false),
+            ),
+            None => return Ok(()),
+        };
+        // A check in progress is the recovery at work, not a detached swarm.
+        // Replacing the handle here would cancel that check on every read, so
+        // the piece never finishes verifying and never re-downloads.
+        if settling {
+            self.publish_failure_epoch.remove(info_hash);
+            return Ok(());
+        }
+        if paused || self.publish_failure_epoch.contains_key(info_hash) {
             self.rebuild_handle_after_publish_failure(info_hash, info)?;
             self.publish_failure_epoch.remove(info_hash);
         }
@@ -2438,7 +2447,7 @@ impl EngineState {
         let failed = libtorrent_sys::fault::failed_pieces(info_hash);
         if failed.is_empty() {
             self.publish_failure_reannounced.remove(info_hash);
-            self.publish_failure_rebuilt.remove(info_hash);
+            self.publish_failure_recheck_at.remove(info_hash);
             self.publish_failure_reannounce_at.remove(info_hash);
             self.publish_failure_rebuild_at.remove(info_hash);
             self.publish_failure_rebuild_count.remove(info_hash);
@@ -3172,31 +3181,65 @@ impl EngineState {
         }
     }
 
-    /// Record that a read met a piece whose publication failed: drop the
-    /// torrent error left by the disk write and resume it, so a later read on
-    /// this mount can fetch the piece again (C-5.5.5), and re-demand the piece.
+    /// Record that a read met a piece whose publication failed and re-demand
+    /// the piece on the current handle (C-5.5.5).
     ///
-    /// The resume runs once per failure epoch: repeat reads of the same
-    /// failure must not re-announce on every poll, while the re-demand is what
-    /// keeps the retry alive and is cheap next to an announce (C-5.5.5).  The
+    /// Every read that meets the record is a fresh demand: it must clear the
+    /// disk error, resume the torrent, put a rebuilt handle back into download
+    /// mode and give the piece a positive priority, or no later publish can
+    /// ever clear the record.  A handle rebuilt after the failure is re-added
+    /// in upload_mode with every piece priority zeroed, and the read that meets
+    /// the record answers before the reader gradient is applied, so without
+    /// this the piece is never requested again (AC-38).  The swarm half —
+    /// re-announce and re-check — stays on a bounded cadence instead: the
     /// failure record is not consumed here, so a later read gets the same
-    /// answer; a successful publish clears it.
+    /// answer and a successful publish clears it.
     fn note_publish_failure(&mut self, info_hash: &str, piece_idx: i32) {
-        if self.publish_failure_rebuilt.insert(info_hash.to_string()) {
-            if let Some(handle) = self.handles.get(info_hash) {
-                handle.clear_error();
-                handle.resume();
-                let _ = handle.force_reannounce();
-                // C-5.5.4: a failed publish must leave the piece neither
-                // complete nor locally available.  libtorrent still holds its
-                // have-bit (the blocks were written), so without a recheck it
-                // never asks for the data again and the publish never retries.
-                let _ = handle.force_recheck();
-            }
-            // The pause's empty-swarm evidence is void (C-5.5.5).
-            self.forget_sourceless_evidence(info_hash);
-            // The re-demand is what keeps the retry alive (C-5.5.5).
-            self.scheduler.piece_retry(info_hash, piece_idx);
+        // The pause's empty-swarm evidence is void (C-5.5.5).
+        self.forget_sourceless_evidence(info_hash);
+        let handle = match self.handles.get(info_hash) {
+            Some(handle) => handle,
+            None => return,
+        };
+        handle.clear_error();
+        handle.resume();
+        // A handle rebuilt after an earlier failure is re-added in upload_mode;
+        // clearing the flag is what lets it request pieces at all.  The flag is
+        // never re-armed (see `UPLOAD_MODE_FLAG`).
+        if !handle.unset_flags(UPLOAD_MODE_FLAG) {
+            tracing::debug!(
+                "read_file_range {}: failed to clear upload_mode for the failed piece",
+                info_hash
+            );
+        }
+        // The re-demand is what keeps the retry alive (C-5.5.5): the scheduler
+        // lifts its suppression and writes a positive priority, and keeps the
+        // piece wanted across recomputes until it is ready or fails again.
+        self.scheduler.piece_retry(handle, info_hash, piece_idx);
+        let now = Instant::now();
+        let announce_due = self
+            .publish_failure_reannounce_at
+            .get(info_hash)
+            .is_none_or(|last| now.saturating_duration_since(*last) >= FOLLOW_UP_REANNOUNCE);
+        if announce_due {
+            let _ = handle.force_reannounce();
+            self.publish_failure_reannounce_at
+                .insert(info_hash.to_string(), now);
+        }
+        // C-5.5.4: a failed publish must leave the piece neither complete nor
+        // locally available.  libtorrent can still hold its have-bit (the
+        // blocks were written), so without a recheck it never asks for the data
+        // again and the publish never retries.  One recheck per window is
+        // enough; its out-of-band priority reset needs the one-shot rewrite.
+        let recheck_due = self
+            .publish_failure_recheck_at
+            .get(info_hash)
+            .is_none_or(|last| now.saturating_duration_since(*last) >= FOLLOW_UP_REBUILD);
+        if recheck_due {
+            let _ = handle.force_recheck();
+            self.publish_failure_recheck_at
+                .insert(info_hash.to_string(), now);
+            self.scheduler.mark_priorities_dirty(info_hash);
         }
     }
 
@@ -3245,7 +3288,6 @@ impl EngineState {
         // piece that is already on disk (C-5.5.4).
         match clear_stale_publish_failure_at(&self.store, &read.info_hash, piece_idx, expected) {
             Some(registered) => {
-                self.publish_failure_rebuilt.remove(&read.info_hash);
                 if registered {
                     read.cached_pieces.insert(piece_idx);
                 }
