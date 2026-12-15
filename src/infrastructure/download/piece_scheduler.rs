@@ -26,6 +26,12 @@ use super::types::FilePieceInfo;
 /// which is why the torrent is never returned to `upload_mode` after a read.
 const DEFAULT_PRIORITY: i32 = 0;
 
+/// Priority a re-demanded piece gets until it is ready: "download this piece",
+/// without the elevation a reader's gradient gives it.  A piece whose publish
+/// failed is re-requested on read demand (C-5.5.5), so it has to stay wanted by
+/// libtorrent even when no reader's window covers it.
+const RETRY_PRIORITY: i32 = 1;
+
 /// Priority gradient configuration for selective piece download.
 #[derive(Debug, Clone)]
 pub struct PiecePriorityConfig {
@@ -150,6 +156,12 @@ pub struct PieceScheduler {
     /// swarm every time), so `recompute` keeps it at [`DEFAULT_PRIORITY`] until
     /// a read clears the record (`piece_retry`).
     failed: HashMap<String, HashSet<i32>>,
+    /// Per-info_hash pieces a read re-demanded after a recorded publication
+    /// failure (`piece_retry`).  They stay wanted at [`RETRY_PRIORITY`] until
+    /// the piece is ready or its publish fails again, so a handle rebuilt after
+    /// the failure (added in upload_mode with every priority zeroed) still
+    /// requests the piece the failure record is waiting on (C-5.5.5).
+    retry: HashMap<String, HashSet<i32>>,
     /// Cache capacity (bytes).  Caps the read-ahead window so prefetch never
     /// outruns the cache: a window larger than the cache would make the
     /// prefetch download evict the pieces the current read is still serving,
@@ -169,6 +181,7 @@ impl PieceScheduler {
             prefetch: HashMap::new(),
             dirty: HashSet::new(),
             failed: HashMap::new(),
+            retry: HashMap::new(),
             cache_capacity_bytes,
         }
     }
@@ -194,6 +207,7 @@ impl PieceScheduler {
         self.prefetch.remove(info_hash);
         self.dirty.remove(info_hash);
         self.failed.remove(info_hash);
+        self.retry.remove(info_hash);
         Ok(())
     }
 
@@ -295,6 +309,13 @@ impl PieceScheduler {
                 }
             }
         }
+        let emptied = self.retry.get_mut(info_hash).is_some_and(|retry| {
+            retry.remove(&piece_index);
+            retry.is_empty()
+        });
+        if emptied {
+            self.retry.remove(info_hash);
+        }
         let clear_prefetch = if let Some(pref) = self.prefetch.get_mut(info_hash) {
             clear_ready_piece(pref, piece_index)
         } else {
@@ -325,6 +346,9 @@ impl PieceScheduler {
         if piece_index < 0 {
             return;
         }
+        if let Some(retry) = self.retry.get_mut(info_hash) {
+            retry.remove(&piece_index);
+        }
         self.failed
             .entry(info_hash.to_string())
             .or_default()
@@ -339,10 +363,20 @@ impl PieceScheduler {
         }
     }
 
-    /// `PieceRetry` event: a read cleared the piece's failure record and is
-    /// about to demand it again (C-5.5.5).  Drop the suppression so the next
-    /// `recompute` can request the piece once more.
-    pub fn piece_retry(&mut self, info_hash: &str, piece_index: i32) {
+    /// `PieceRetry` event: a read met a recorded publication failure and
+    /// demands the piece again (C-5.5.5).  Drop the suppression, record the
+    /// demand, and write a positive priority to the handle.
+    ///
+    /// The write is what makes the retry real: a handle rebuilt after the
+    /// failure is re-added in upload_mode with every piece priority zeroed, and
+    /// the read that answers the failure returns before the reader gradient is
+    /// applied, so without this the piece is never requested again and the
+    /// failure record can never clear (AC-38).  The piece stays in `retry` so
+    /// later recomputes keep it wanted until it is ready or fails again.
+    pub fn piece_retry(&mut self, handle: &TorrentHandle, info_hash: &str, piece_index: i32) {
+        if piece_index < 0 {
+            return;
+        }
         let empty = match self.failed.get_mut(info_hash) {
             Some(failed) => {
                 failed.remove(&piece_index);
@@ -352,6 +386,19 @@ impl PieceScheduler {
         };
         if empty {
             self.failed.remove(info_hash);
+        }
+        self.retry
+            .entry(info_hash.to_string())
+            .or_default()
+            .insert(piece_index);
+        if let Some(priorities) = self.elevated.get_mut(info_hash) {
+            if let Some(priority) = priorities.get_mut(piece_index as usize) {
+                let wanted = RETRY_PRIORITY.max(*priority);
+                if *priority != wanted {
+                    *priority = wanted;
+                    handle.set_piece_priority(piece_index, wanted);
+                }
+            }
         }
     }
 
@@ -420,6 +467,7 @@ impl PieceScheduler {
         self.prefetch.remove(info_hash);
         self.dirty.remove(info_hash);
         self.failed.remove(info_hash);
+        self.retry.remove(info_hash);
     }
 
     // ── Internals ─────────────────────────────────────────────────────
@@ -459,16 +507,29 @@ impl PieceScheduler {
             .unwrap_or(&[]);
         let prefetch = self.prefetch.get(info_hash).map(|p| p.as_slice());
         let failed = self.failed.get(info_hash);
-        let target = match resolve_target(readers, prefetch, num_pieces as usize) {
-            Some(t) => t,
+        let retrying = self.retry.get(info_hash);
+        let resolved;
+        let idle_target;
+        let target: &[i32] = match resolve_target(readers, prefetch, num_pieces as usize) {
+            Some(t) => {
+                resolved = t;
+                &resolved
+            }
             None => {
-                // Nothing wanted (no readers, no prefetch): idle baseline.
-                // Bulk-reset every piece to `dont_download`.
-                for prio in priorities.iter_mut() {
-                    *prio = DEFAULT_PRIORITY;
+                // Nothing wanted (no readers, no prefetch).  A piece a read
+                // re-demanded after a publication failure stays wanted until it
+                // is ready or fails again (C-5.5.5), so the idle baseline must
+                // not bulk-reset it away; the per-piece path below keeps it at
+                // [`RETRY_PRIORITY`].
+                if retrying.is_none_or(|r| r.is_empty()) {
+                    for prio in priorities.iter_mut() {
+                        *prio = DEFAULT_PRIORITY;
+                    }
+                    handle.set_all_piece_priorities(DEFAULT_PRIORITY);
+                    return;
                 }
-                handle.set_all_piece_priorities(DEFAULT_PRIORITY);
-                return;
+                idle_target = vec![DEFAULT_PRIORITY; num_pieces as usize];
+                &idle_target
             }
         };
 
@@ -483,7 +544,18 @@ impl PieceScheduler {
             // would fail again and pause the torrent once more.  Keep it out of
             // the wanted set until a read clears the record (`piece_retry`).
             let suppressed = prio != 0 && failed.is_some_and(|f| f.contains(&(p as i32)));
-            let new_prio = if cached || suppressed { 0 } else { prio };
+            let retried = retrying.is_some_and(|r| r.contains(&(p as i32)));
+            // A re-demanded piece is wanted even with no reader left, but a
+            // reader's gradient still wins when it is higher (C-5.5.5).
+            let new_prio = if cached || suppressed {
+                DEFAULT_PRIORITY
+            } else {
+                prio.max(if retried {
+                    RETRY_PRIORITY
+                } else {
+                    DEFAULT_PRIORITY
+                })
+            };
             // Skip unchanged pieces on the ordinary path (O(changed)); the
             // in-memory cache is authoritative except after a recheck, whose
             // out-of-band priority reset is covered by the one-shot full
@@ -1145,6 +1217,85 @@ mod tests {
             s.prefetch.get(info_hash).map(|gradient| gradient[0]),
             Some(7),
             "the retained prefetch window must keep driving the re-download"
+        );
+    }
+    /// A piece a read re-demanded after a recorded publish failure stays
+    /// wanted with no reader left: the idle baseline must not zero it away, or
+    /// the retry never fetches the piece and the failure record never clears
+    /// (C-5.5.5, AC-38).
+    #[test]
+    fn retry_piece__stays_wanted_when_the_reader_is_gone() {
+        let info_hash = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b";
+        let (_dir, store, handle) = piece_cache_rig(info_hash);
+        let mut s = PieceScheduler::new(PiecePriorityConfig::default(), 1024 * 1024 * 1024);
+        s.init_torrent(info_hash, 4, 16, 64).unwrap();
+
+        s.piece_failed(&handle, info_hash, 2);
+        s.recompute(&handle, info_hash, &store);
+        assert_eq!(
+            s.get_piece_priority(info_hash, 2),
+            0,
+            "a failed piece stays unwanted until a read re-demands it"
+        );
+
+        s.piece_retry(&handle, info_hash, 2);
+        assert_eq!(
+            s.get_piece_priority(info_hash, 2),
+            RETRY_PRIORITY,
+            "the read's demand must be written to the handle"
+        );
+
+        // The answering read releases its reader right after: a recompute with
+        // no reader must keep the demand, which is the whole retry (AC-38).
+        s.reader_released(&handle, info_hash, ReadId(1), &store);
+        assert_eq!(
+            s.get_piece_priority(info_hash, 2),
+            RETRY_PRIORITY,
+            "the idle baseline must not zero a re-demanded piece"
+        );
+
+        // A publish failure of the retry suppresses it again.
+        s.piece_failed(&handle, info_hash, 2);
+        s.recompute(&handle, info_hash, &store);
+        assert_eq!(
+            s.get_piece_priority(info_hash, 2),
+            0,
+            "a failed retry must not stay wanted"
+        );
+
+        // A successful publish drops the demand and the priority with it.
+        s.piece_retry(&handle, info_hash, 2);
+        s.piece_ready(&handle, info_hash, 2);
+        s.recompute(&handle, info_hash, &store);
+        assert_eq!(
+            s.get_piece_priority(info_hash, 2),
+            0,
+            "a ready piece must not keep the retry priority"
+        );
+    }
+
+    /// A reader's gradient still wins over the retry priority, so a re-demand
+    /// never lowers a piece the current read window already elevated.
+    #[test]
+    fn retry_piece__keeps_a_higher_reader_gradient() {
+        let info_hash = "1f2e3d4c5b6a79880a1b2c3d4e5f60718293a4b5";
+        let (_dir, store, handle) = piece_cache_rig(info_hash);
+        let mut s = PieceScheduler::new(PiecePriorityConfig::default(), 1024 * 1024 * 1024);
+        s.init_torrent(info_hash, 4, 16, 64).unwrap();
+        s.readers.insert(
+            info_hash.to_string(),
+            vec![ReadRange {
+                id: ReadId(1),
+                gradient: vec![0, 6, 0, 0],
+            }],
+        );
+
+        s.piece_retry(&handle, info_hash, 1);
+        s.recompute(&handle, info_hash, &store);
+        assert_eq!(
+            s.get_piece_priority(info_hash, 1),
+            6,
+            "the retry must not lower a piece the read window already wants"
         );
     }
 }
