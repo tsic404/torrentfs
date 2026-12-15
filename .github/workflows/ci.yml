@@ -258,7 +258,7 @@ jobs:
           perl -c ./tests/acceptance/lib_dir_walk.pl
           bash -n ./tests/acceptance/tc_ingest_01.sh
           bash -n ./tests/acceptance/tc_ingest_03.sh
-          bash -n ./tests/acceptance/tc_ingest_06.sh
+          bash -n ./tests/acceptance/torrent_rejection_retry.sh
           bash -n ./tests/acceptance/tc_rofs_01.sh
           bash -n ./tests/acceptance/tc_read_04.sh
           bash -n ./tests/acceptance/tc_stats_01.sh
@@ -836,7 +836,7 @@ jobs:
           # so a fixture regression fails here instead of surfacing only in
           # acceptance execution.
           ran=0
-          for tc in tc_ingest_01 tc_ingest_03 tc_ingest_06 tc_rofs_01 tc_read_04 tc_stats_01 tc_stats_02 tc_recovery_01 tc_cache_02 tc_cache_03 tc_recovery_05 \
+          for tc in tc_ingest_01 tc_ingest_03 torrent_rejection_retry tc_rofs_01 tc_read_04 tc_stats_01 tc_stats_02 tc_recovery_01 tc_cache_02 tc_cache_03 tc_recovery_05 \
                     tc_read_01 tc_ingest_02 tc_stats_06 tc_seeding_02; do
             rc=0
             ./tests/acceptance/$tc.sh ./target/release/torrentfs "/tmp/torrentfs_acceptance_$tc" || rc=$?

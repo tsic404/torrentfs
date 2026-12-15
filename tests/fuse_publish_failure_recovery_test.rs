@@ -175,7 +175,7 @@ fn fuse_read_with_recorded_publish_failure__answers_eio_then_next_read_recovers(
         &config,
     );
     let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
-    svc.write(created.attr.ino, 0, &torrent_data)
+    svc.write(created.attr.ino, created.fh, 0, &torrent_data)
         .expect("write torrent bytes");
     svc.flush(created.attr.ino).expect("flush torrent");
     svc.release(created.fh).expect("release torrent");
@@ -370,7 +370,7 @@ fn fuse_read_with_a_paused_handle__rebuilds_the_swarm_and_serves_the_piece() {
         &config,
     );
     let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
-    svc.write(created.attr.ino, 0, &torrent_data)
+    svc.write(created.attr.ino, created.fh, 0, &torrent_data)
         .expect("write torrent bytes");
     svc.flush(created.attr.ino).expect("flush torrent");
     svc.release(created.fh).expect("release torrent");
@@ -479,7 +479,7 @@ fn fuse_read_after_a_real_publish_failure__retries_and_publishes_on_the_same_mou
         &config,
     );
     let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
-    svc.write(created.attr.ino, 0, &torrent_data)
+    svc.write(created.attr.ino, created.fh, 0, &torrent_data)
         .expect("write torrent bytes");
     svc.flush(created.attr.ino).expect("flush torrent");
     svc.release(created.fh).expect("release torrent");
@@ -638,7 +638,7 @@ fn fuse_read_of_a_piece_published_with_a_stale_failure_record__clears_it_and_ser
         &config,
     );
     let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
-    svc.write(created.attr.ino, 0, &torrent_data)
+    svc.write(created.attr.ino, created.fh, 0, &torrent_data)
         .expect("write torrent bytes");
     svc.flush(created.attr.ino).expect("flush torrent");
     svc.release(created.fh).expect("release torrent");
@@ -771,7 +771,7 @@ fn fuse_read_after_a_late_seeder_and_a_blocked_publish__serves_on_the_same_mount
         &config,
     );
     let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
-    svc.write(created.attr.ino, 0, &torrent_data)
+    svc.write(created.attr.ino, created.fh, 0, &torrent_data)
         .expect("write torrent bytes");
     svc.flush(created.attr.ino).expect("flush torrent");
     svc.release(created.fh).expect("release torrent");
@@ -889,7 +889,7 @@ fn same_mount_retry__publishes_the_failed_piece_once_the_blocker_is_removed() {
         &config,
     );
     let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
-    svc.write(created.attr.ino, 0, &torrent_data)
+    svc.write(created.attr.ino, created.fh, 0, &torrent_data)
         .expect("write torrent bytes");
     svc.flush(created.attr.ino).expect("flush torrent");
     svc.release(created.fh).expect("release torrent");
@@ -994,7 +994,7 @@ fn rebuilt_handle_after_a_publish_failure__re_demands_the_piece_on_the_same_moun
         &config,
     );
     let created = svc.create(METADATA_INO, FILENAME).expect("create entry");
-    svc.write(created.attr.ino, 0, &torrent_data)
+    svc.write(created.attr.ino, created.fh, 0, &torrent_data)
         .expect("write torrent bytes");
     svc.flush(created.attr.ino).expect("flush torrent");
     svc.release(created.fh).expect("release torrent");

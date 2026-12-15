@@ -162,7 +162,7 @@ fn tc_rofs_02_move_across_the_data_boundary_is_erofs() {
     let other = svc
         .create(METADATA_INO, "other.torrent")
         .expect("create metadata entry");
-    svc.write(other.attr.ino, 0, &torrent_bytes)
+    svc.write(other.attr.ino, other.fh, 0, &torrent_bytes)
         .expect("write metadata entry");
 
     let metadata_before = listing(svc, METADATA_INO);
@@ -265,7 +265,7 @@ fn tc_rofs_02_unmaterialized_data_parent_still_decides_erofs() {
     let other = svc
         .create(METADATA_INO, "other.torrent")
         .expect("create metadata entry");
-    svc.write(other.attr.ino, 0, &torrent_bytes)
+    svc.write(other.attr.ino, other.fh, 0, &torrent_bytes)
         .expect("write metadata entry");
 
     // A data-range inode no lookup ever produced: absent from `data_inodes`

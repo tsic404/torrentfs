@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Clone, Default)]
 pub struct MetricsSnapshot {
     // ── Three-tier cache hit/miss ─────────────────────────────────────
+    /// Delivery registrations: `.torrent` writes whose close started a persist
+    /// (C-2.5.3 — one per write round).
+    pub deliveries_registered: u64,
     /// L1 (memory) cache: whole-file reads served from `torrent_data_cache`.
     pub l1_hits: u64,
     pub l1_misses: u64,
@@ -45,6 +48,8 @@ pub struct MetricsSnapshot {
 
 /// Shared, atomically-updated observability counters.
 pub struct Metrics {
+    /// `.torrent` deliveries registered by a close (one per write round).
+    deliveries_registered: AtomicU64,
     // L1 memory cache
     l1_hits: AtomicU64,
     l1_misses: AtomicU64,
@@ -83,6 +88,7 @@ impl Default for Metrics {
 impl Metrics {
     pub fn new() -> Self {
         Self {
+            deliveries_registered: AtomicU64::new(0),
             l1_hits: AtomicU64::new(0),
             l1_misses: AtomicU64::new(0),
             l1_entries: AtomicU64::new(0),
@@ -174,6 +180,16 @@ impl Metrics {
 
     /// Record one piece-wait poll; `ready` is true when the poll observed
     /// the piece already available (have_piece or cache hit).
+    /// Record that a close registered the delivered `.torrent` (C-2.5.3).
+    pub fn record_delivery(&self) {
+        self.deliveries_registered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Delivery registrations so far; one per settled write round.
+    pub fn deliveries_registered(&self) -> u64 {
+        self.deliveries_registered.load(Ordering::Relaxed)
+    }
+
     pub fn record_poll(&self, ready: bool) {
         self.poll_checks.fetch_add(1, Ordering::Relaxed);
         if ready {
@@ -207,6 +223,7 @@ impl Metrics {
     /// Take an immutable snapshot of all counters.
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
+            deliveries_registered: self.deliveries_registered.load(Ordering::Relaxed),
             l1_hits: self.l1_hits.load(Ordering::Relaxed),
             l1_misses: self.l1_misses.load(Ordering::Relaxed),
             l1_entries: self.l1_entries.load(Ordering::Relaxed),

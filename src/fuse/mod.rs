@@ -26,7 +26,7 @@ use std::time::Instant;
 use std::time::{Duration, UNIX_EPOCH};
 
 pub use self::fs_service::FsService;
-use self::fs_types::{Attr, FileKind, OpenOutcome, ReadOutcome, StatsKind};
+use self::fs_types::{Attr, FileKind, OpenMode, OpenOutcome, ReadOutcome, StatsKind};
 pub use self::worker_pool::WorkerPool;
 use fuser::{
     consts::FOPEN_DIRECT_IO, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
@@ -677,10 +677,18 @@ fn kind_to_fuse(kind: FileKind) -> fuser::FileType {
 
 impl Filesystem for TorrentFs {
     fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), c_int> {
-        if let Err(e) = config.add_capabilities(fuser::consts::FUSE_ASYNC_READ) {
-            tracing::warn!("Failed to set FUSE_CAP_ASYNC_READ: {:?}", e);
-        } else {
-            tracing::info!("FUSE_CAP_ASYNC_READ enabled");
+        for (name, capability) in [
+            ("FUSE_CAP_ASYNC_READ", fuser::consts::FUSE_ASYNC_READ),
+            (
+                "FUSE_CAP_ATOMIC_O_TRUNC",
+                fuser::consts::FUSE_ATOMIC_O_TRUNC,
+            ),
+        ] {
+            if let Err(e) = config.add_capabilities(capability) {
+                tracing::warn!("Failed to set {}: {:?}", name, e);
+            } else {
+                tracing::info!("{} enabled", name);
+            }
         }
         Ok(())
     }
@@ -726,8 +734,19 @@ impl Filesystem for TorrentFs {
         }
     }
 
-    fn open(&mut self, _req: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
-        match self.service.open(ino) {
+    fn open(&mut self, _req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
+        // The kernel strips `O_CREAT` from `FUSE_OPEN` (measured: a `cp`
+        // retry reaches this adapter as 0x8201 — `O_WRONLY|O_TRUNC`, no
+        // `O_CREAT`), so `O_TRUNC` is the only truncation signal a retry
+        // leaves here. The rebuilt inode stays out of the namespace until a
+        // close finds valid content, so a truncating open alone revives
+        // nothing.
+        let mode = if flags & libc::O_TRUNC != 0 {
+            OpenMode::Truncate
+        } else {
+            OpenMode::Plain
+        };
+        match self.service.open_file(ino, mode) {
             Ok(OpenOutcome { fh, direct_io }) => {
                 // data/ torrent files set direct_io so the kernel
                 // bypasses its page cache; otherwise `filemap_read_folio`
@@ -740,8 +759,11 @@ impl Filesystem for TorrentFs {
         }
     }
 
-    fn flush(&mut self, _req: &Request, ino: u64, _fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
-        match self.service.flush(ino) {
+    fn flush(&mut self, _req: &Request, ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
+        // M-1 / C-2.4.2: only the handle that owns the inode's active write
+        // round may validate its buffer (and have the rejection reported to
+        // its caller). A replaced handle's flush has nothing to report.
+        match self.service.flush_owned(ino, fh) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e.into()),
         }
@@ -980,7 +1002,7 @@ impl Filesystem for TorrentFs {
         &mut self,
         _req: &Request,
         ino: u64,
-        _fh: u64,
+        fh: u64,
         offset: i64,
         data: &[u8],
         _write_flags: u32,
@@ -988,7 +1010,7 @@ impl Filesystem for TorrentFs {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        match self.service.write(ino, offset, data) {
+        match self.service.write(ino, fh, offset, data) {
             Ok(n) => reply.written(n),
             Err(e) => reply.error(e.into()),
         }
@@ -1028,7 +1050,7 @@ impl Filesystem for TorrentFs {
         atime: Option<fuser::TimeOrNow>,
         mtime: Option<fuser::TimeOrNow>,
         ctime: Option<std::time::SystemTime>,
-        _fh: Option<u64>,
+        fh: Option<u64>,
         crtime: Option<std::time::SystemTime>,
         chgtime: Option<std::time::SystemTime>,
         bkuptime: Option<std::time::SystemTime>,
@@ -1052,7 +1074,14 @@ impl Filesystem for TorrentFs {
             || chgtime.is_some()
             || bkuptime.is_some();
         let truncate = if attr_change { None } else { size };
-        match self.service.setattr(ino, truncate) {
+        // M-1: a truncate that arrived through an open handle belongs to that
+        // handle's write round; a path truncate (`fh` is `None`) settles
+        // nothing by itself.
+        let result = match (truncate, fh) {
+            (Some(size), Some(fh)) => self.service.setattr_in_handle(ino, fh, Some(size)),
+            _ => self.service.setattr(ino, truncate),
+        };
+        match result {
             Ok(attr) => reply.attr(&TTL, &self.to_fuse_attr(&attr)),
             Err(e) => reply.error(e.into()),
         }

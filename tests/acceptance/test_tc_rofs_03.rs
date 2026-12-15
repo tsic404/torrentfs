@@ -43,7 +43,7 @@ fn assert_stats_attr(svc: &mut FsService, label: &str, parent: u64, ino: u64) {
 /// and the attributes must be unchanged after each rejection.
 fn assert_mutations_rejected(svc: &mut FsService, label: &str, parent: u64, ino: u64) {
     let err = svc
-        .write(ino, 0, b"x")
+        .write(ino, 0, 0, b"x")
         .expect_err("write to .stats must fail");
     assert_eq!(
         errno(err),

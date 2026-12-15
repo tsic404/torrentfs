@@ -127,7 +127,7 @@ fn root_total(stats: &str) -> Option<usize> {
 fn write_torrent(svc: &mut FsService, parent: u64, filename: &str, name: &str) {
     let created = svc.create(parent, filename).expect("create .torrent");
     let bytes = single_file_torrent(name);
-    svc.write(created.attr.ino, 0, &bytes)
+    svc.write(created.attr.ino, created.fh, 0, &bytes)
         .expect("write .torrent bytes");
     svc.release(created.fh).expect("release .torrent");
 }

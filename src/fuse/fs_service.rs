@@ -8,14 +8,14 @@
 //!
 //! See the architecture design doc §5.2 for the namespace × operation table.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, error, info, warn};
 
@@ -31,7 +31,7 @@ use crate::services::download::DownloadService;
 use crate::services::torrent::{ContentVersion, FileIdentity, TorrentService};
 
 use super::fs_types::{
-    Attr, Created, DirEntry, Entry, FileKind, OpenOutcome, ReadOutcome, StatsKind,
+    Attr, Created, DirEntry, Entry, FileKind, OpenMode, OpenOutcome, ReadOutcome, StatsKind,
 };
 use super::inodes::{
     DataInode, InodeData, InodeManager, DATA_DIR_INO_BASE, DATA_INO, DATA_TORRENT_INO_BASE,
@@ -257,7 +257,48 @@ pub struct FsService {
     /// Built pending-torrent lookups, invalidated whenever metadata content or
     /// inode structure changes (see [`PendingIndexCache`]).
     pending_index_cache: Arc<Mutex<PendingIndexCache>>,
+    /// Rejected `.torrent` writes a same-name retry may still name through the
+    /// kernel's cached dentry, oldest first (see
+    /// [`Self::restore_rejected_metadata`]).
+    rejected_metadata: Vec<RejectedMetadata>,
+    /// Rejected `.torrent` inodes a rewrite still holds open. They stay out of
+    /// the metadata namespace until that handle closes (see
+    /// [`Self::retire_rejected_torrent`]).
+    open_rejected: HashSet<u64>,
 }
+
+/// What one close has to do with the bytes it took out of its inode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseVerdict {
+    Empty,
+    Oversized,
+    Invalid,
+    Valid,
+}
+
+/// One rejected `.torrent` write remembered until its kernel dentry expires.
+///
+/// The kernel keeps the dentry its CREATE reply installed. `release` deletes
+/// the inode and asks for that dentry to be invalidated, but the notification
+/// is best-effort and FUSE `RELEASE` runs in the background, so the first
+/// `O_TRUNC` retry can still resolve to the deleted inode. Answering `ENOENT`
+/// there would let the cache decide the retry instead of its content
+/// (C-2.4.4).
+struct RejectedMetadata {
+    /// The inode the rejection deleted, which the stale dentry still names.
+    ino: u64,
+    /// Directory the rejected file lived in.
+    parent: u64,
+    /// The rejected file's name.
+    name: String,
+    /// When the rejection happened; entries expire with the kernel entry.
+    at: Instant,
+}
+
+/// How long a rejection stays recognizable by the inode it deleted: the FUSE
+/// entry TTL (1 s) plus margin, since the kernel may keep serving the dentry
+/// until then.
+const REJECTED_METADATA_TTL: Duration = Duration::from_secs(2);
 
 // ── Kernel cache invalidation ─────────────────────────────────
 // `EntryInvalidator::inval_entry` sends `FUSE_NOTIFY_INVAL_ENTRY`, purging the
@@ -278,6 +319,23 @@ impl FsService {
                 );
             }
         }
+    }
+
+    /// Invalidate the kernel's cached dentry for a rejected `metadata/` entry.
+    ///
+    /// Sent from a detached thread: `FUSE_NOTIFY_INVAL_ENTRY` takes the parent
+    /// directory's inode lock, and the kernel already holds it for the request
+    /// whose rejection we are answering, so notifying from the dispatch thread
+    /// deadlocks the mount. The persist thread notifies detached for the same
+    /// reason. `data/` parents have no such lock held, which is why
+    /// [`Self::inval_data_entry`] can stay synchronous.
+    fn inval_metadata_entry_detached(&self, parent: u64, name: &str) {
+        let Some(Some(sink)) = self.notifier.get() else {
+            return;
+        };
+        let sink = Arc::clone(sink);
+        let name = name.to_string();
+        std::thread::spawn(move || notify_inval_entry(&sink, parent, &name));
     }
 
     /// Split a `data/` source-path directory into its `(parent_ino, name)`
@@ -621,6 +679,11 @@ impl FsService {
             let mut by_parent: HashMap<u64, Vec<(u64, FileKind, String)>> = HashMap::new();
             let mut by_name: HashMap<u64, HashMap<String, u64>> = HashMap::new();
             for (ino, data) in &self.inode_mgr.inodes {
+                // A rejection deferred by an open rewrite is not in the
+                // namespace: only that handle still names the inode.
+                if self.open_rejected.contains(ino) {
+                    continue;
+                }
                 let (parent, name, kind) = match data {
                     InodeData::Directory { parent, name } if !name.is_empty() => {
                         (*parent, name, FileKind::Directory)
@@ -658,6 +721,33 @@ impl FsService {
         self.metadata_index
             .as_ref()
             .expect("metadata index was just built")
+    }
+
+    /// Whether a live metadata inode other than `ino` already owns
+    /// `(parent, name)` — a create that ran while `ino` was hidden behind
+    /// [`Self::open_rejected`]. Scans the table because the name index hides
+    /// `ino` and would answer with whichever duplicate it happens to insert
+    /// last.
+    fn name_owned_by_other(&self, ino: u64, parent: u64, name: &str) -> bool {
+        self.inode_mgr.inodes.iter().any(|(other, data)| {
+            if *other == ino {
+                return false;
+            }
+            match data {
+                InodeData::File {
+                    parent: other_parent,
+                    name: other_name,
+                    unlinked: false,
+                    ..
+                } => *other_parent == parent && other_name == name,
+                // A same-name directory owns the name just as a file does.
+                InodeData::Directory {
+                    parent: other_parent,
+                    name: other_name,
+                } => !other_name.is_empty() && *other_parent == parent && other_name == name,
+                _ => false,
+            }
+        })
     }
 
     /// Resolve one child of a metadata directory by name.
@@ -733,6 +823,8 @@ impl FsService {
             content_versions: Arc::new(Mutex::new(HashMap::new())),
             read_cancel_sink: Arc::new(OnceLock::new()),
             buffered_torrents: HashMap::new(),
+            open_rejected: HashSet::new(),
+            rejected_metadata: Vec::new(),
             pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
         }
     }
@@ -1342,6 +1434,157 @@ impl FsService {
             }
         }
     }
+
+    /// [`Self::open`] for the FUSE adapter, which knows how the caller opened.
+    ///
+    /// A truncating open can still name a `.torrent` the daemon rejected: the
+    /// kernel keeps the dentry its CREATE reply installed until the entry
+    /// invalidation lands, and FUSE `RELEASE` is a background request, so the
+    /// first same-name retry may reach the daemon before the notification.
+    /// Rebuilding that inode keeps the retry's verdict with its content
+    /// (C-2.4.4) instead of failing `ENOENT` on the deleted inode.
+    ///
+    /// The rebuild does not publish the name: the inode stays behind
+    /// [`Self::open_rejected`] until a close finds valid content, so a
+    /// truncating open that writes nothing — or invalid bytes — never brings
+    /// the rejected name back. A non-truncating open never rebuilds anything.
+    ///
+    /// Negotiating atomic truncation also removed the kernel's follow-up
+    /// `SETATTR`, which used to answer `EROFS` for `data/` and `EPERM` for the
+    /// immutable namespaces; classify a truncating open here so those keep
+    /// their verdict instead of handing out a write-mode handle.
+    pub fn open_file(&mut self, ino: u64, mode: OpenMode) -> FsResult<OpenOutcome> {
+        if mode == OpenMode::Plain {
+            if self.open_rejected.contains(&ino) {
+                // The inode only survives for the rewrite that holds it; the
+                // name stays absent to everything else.
+                return Err(FsError::NotFound);
+            }
+            return self.open(ino);
+        }
+        if ino == ROOT_INO
+            || ino == METADATA_INO
+            || ino == STATS_INO
+            || InodeManager::is_stats_ino(ino)
+        {
+            return Err(FsError::NotPermitted);
+        }
+        if InodeManager::is_data_namespace(ino) {
+            return Err(FsError::ReadOnlyFileSystem);
+        }
+        self.restore_rejected_metadata(ino);
+        // The truncation must land before the caller's bytes: the kernel no
+        // longer sends the separate `SETATTR` that did it.
+        self.buffered_torrents.remove(&ino);
+        let cleared = match self.inode_mgr.inodes.get_mut(&ino) {
+            Some(InodeData::File { data, .. }) => {
+                let had_bytes = !data.is_empty();
+                data.clear();
+                had_bytes
+            }
+            _ => false,
+        };
+        if cleared {
+            self.invalidate_pending_index();
+        }
+        let outcome = self.open(ino)?;
+        // M-1: a successful truncating reopen replaces the active round with
+        // an empty buffer owned by this handle; the previous round may no
+        // longer settle anything. A removed inode gets no round at all.
+        if !self.inode_mgr.is_unlinked_file(ino) {
+            self.inode_mgr.begin_write_round(ino, outcome.fh);
+        }
+        Ok(outcome)
+    }
+
+    /// Remember that `release` just rejected the `.torrent` at `ino`.
+    ///
+    /// Only `ino` ties the rejection to the kernel's stale dentry, and only
+    /// for the entry TTL; see [`RejectedMetadata`].
+    fn record_rejected_metadata(&mut self, ino: u64, parent: u64, name: &str) {
+        let now = Instant::now();
+        // Expiry is the only eviction: dropping an unexpired record would let
+        // the kernel's still-valid dentry decide the next retry again. The
+        // latest rejection of a name is the one its dentry names.
+        self.rejected_metadata.retain(|entry| {
+            now.duration_since(entry.at) < REJECTED_METADATA_TTL
+                && !(entry.parent == parent && entry.name == name)
+        });
+        self.rejected_metadata.push(RejectedMetadata {
+            ino,
+            parent,
+            name: name.to_string(),
+            at: now,
+        });
+    }
+
+    /// Rebuild the inode a rejected write left behind while the kernel still
+    /// holds its dentry.
+    ///
+    /// The rebuilt inode stays behind [`Self::open_rejected`], so `lookup`,
+    /// `getattr`, `readdir` and `create` keep reporting the name as absent; it
+    /// only becomes visible when a close finds valid content. It starts empty,
+    /// so the retry's bytes are exactly what close later judges. The entry is
+    /// dropped with the kernel dentry ([`REJECTED_METADATA_TTL`]) or when a
+    /// create already took the name, and then the stale open keeps failing
+    /// `ENOENT`.
+    fn restore_rejected_metadata(&mut self, ino: u64) {
+        let now = Instant::now();
+        self.rejected_metadata
+            .retain(|entry| now.duration_since(entry.at) < REJECTED_METADATA_TTL);
+        let Some(index) = self
+            .rejected_metadata
+            .iter()
+            .position(|entry| entry.ino == ino)
+        else {
+            return;
+        };
+        if self.inode_mgr.inodes.contains_key(&ino) {
+            self.rejected_metadata.remove(index);
+            return;
+        }
+        let rejected = self.rejected_metadata.remove(index);
+        if self
+            .metadata_child(rejected.parent, &rejected.name)
+            .is_some()
+        {
+            return;
+        }
+        self.inode_mgr.inodes.insert(
+            ino,
+            InodeData::File {
+                parent: rejected.parent,
+                name: rejected.name,
+                data: Vec::new(),
+                unlinked: false,
+            },
+        );
+        self.open_rejected.insert(ino);
+        self.touch_metadata_index();
+    }
+
+    /// Drop a rejected `.torrent` from the metadata namespace.
+    ///
+    /// Only the last close reaches this: [`Self::release_with_pending_timeout`]
+    /// hands the content back while another handle is still open, so the name
+    /// is deleted now and stays recognizable for one stale-dentry retry
+    /// ([`Self::restore_rejected_metadata`]).
+    fn retire_rejected_torrent(&mut self, ino: u64, parent: u64, name: &str, data: Vec<u8>) {
+        self.record_rejected_metadata(ino, parent, name);
+        if self.inode_mgr.open_handle_count(ino) > 0 {
+            // C-2.4.4: an open reference keeps the rejected buffer inode — out
+            // of the namespace — until its last close; the reader still reads
+            // the rejected bytes.
+            if !data.is_empty() {
+                self.restore_buffered_file(ino, data);
+            }
+            self.open_rejected.insert(ino);
+            self.touch_metadata_index();
+            return;
+        }
+        self.open_rejected.remove(&ino);
+        self.inode_mgr.inodes.remove(&ino);
+    }
     pub fn opendir(&mut self, ino: u64) -> FsResult<()> {
         self.drain_projection_evictions();
         match ino {
@@ -1436,6 +1679,9 @@ impl FsService {
 
         let fh = NEXT_FH.fetch_add(1, Ordering::SeqCst);
         self.inode_mgr.open_files.insert(fh, new_ino);
+        // M-1: creating a file to deliver starts its first write round, even
+        // if nothing is written — this handle's close judges the buffer.
+        self.inode_mgr.begin_write_round(new_ino, fh);
 
         info!(
             "Created file {} with inode {} in {}",
@@ -1449,7 +1695,7 @@ impl FsService {
         })
     }
 
-    pub fn write(&mut self, ino: u64, offset: i64, data: &[u8]) -> FsResult<u32> {
+    pub fn write(&mut self, ino: u64, fh: u64, offset: i64, data: &[u8]) -> FsResult<u32> {
         // `.stats` files have virtual, immutable attributes — not a read-only
         // namespace — so a write is rejected with `EPERM` (`NotPermitted`),
         // matching `setattr` and `symlink`. Derived stats inodes belong to the
@@ -1474,7 +1720,7 @@ impl FsService {
         self.invalidate_pending_index();
         self.adopt_buffered_torrent(ino);
 
-        match self.inode_mgr.inodes.get_mut(&ino) {
+        let written = match self.inode_mgr.inodes.get_mut(&ino) {
             Some(InodeData::File {
                 data: file_data,
                 name,
@@ -1517,6 +1763,12 @@ impl FsService {
                     )));
                 }
 
+                // M-1 / C-2.2: a zero-length write returns 0 and changes
+                // nothing. Resizing to `offset` first would zero-fill past
+                // EOF and silently rewrite the payload the owner will deliver.
+                if data.is_empty() {
+                    return Ok(0);
+                }
                 if offset > file_data.len() {
                     file_data.resize(offset, 0);
                 }
@@ -1531,7 +1783,26 @@ impl FsService {
             }
             Some(InodeData::Directory { .. }) => Err(FsError::IsDirectory),
             None => Err(FsError::NotFound),
+        };
+        // M-1: bytes written through a handle that does not own the inode's
+        // write round make it the owner, and the previous round may no longer
+        // settle. Zero-length and failed writes acquire nothing.
+        if let Ok(written) = written {
+            // M-1: a removed name (unlink, overwrite rename) ends the inode's
+            // settlement right; a handle that outlives it must not take a new
+            // round, so its close can neither deliver nor revive the name.
+            if written > 0
+                && !self.inode_mgr.is_unlinked_file(ino)
+                && !self.inode_mgr.owns_write_round(ino, fh)
+            {
+                let round = self.inode_mgr.begin_write_round(ino, fh);
+                debug!(
+                    "Write round {} of inode {} taken over by handle {}",
+                    round.round, ino, round.owner
+                );
+            }
         }
+        written
     }
 
     /// Validate a buffered `.torrent` on close (flush).
@@ -1581,6 +1852,36 @@ impl FsService {
         Ok(())
     }
 
+    /// `FLUSH` from one handle (C-2.4.2, M-1): only the handle that owns the
+    /// inode's active write round validates its buffer and records the
+    /// rejection. Any other handle has nothing to report to its caller.
+    pub fn flush_owned(&mut self, ino: u64, fh: u64) -> FsResult<()> {
+        if !self.inode_mgr.owns_write_round(ino, fh) {
+            return Ok(());
+        }
+        self.flush(ino)
+    }
+
+    /// [`Self::setattr`] for a truncate that arrived through an open handle.
+    ///
+    /// M-1: a handle-scoped truncate updates the active round's buffer, and a
+    /// handle that does not own the round takes it over. A path truncate never
+    /// produces a settleable handle, so it does not go through here.
+    pub fn setattr_in_handle(&mut self, ino: u64, fh: u64, size: Option<u64>) -> FsResult<Attr> {
+        let attr = self.setattr(ino, size)?;
+        if size.is_some()
+            && !self.inode_mgr.is_unlinked_file(ino)
+            && !self.inode_mgr.owns_write_round(ino, fh)
+        {
+            let round = self.inode_mgr.begin_write_round(ino, fh);
+            debug!(
+                "Truncate round {} of inode {} taken over by handle {}",
+                round.round, ino, round.owner
+            );
+        }
+        Ok(attr)
+    }
+
     /// Persist a closed `.torrent` into the database (release).
     pub fn release(&mut self, fh: u64) -> FsResult<()> {
         self.release_with_pending_timeout(fh, PENDING_ADD_TIMEOUT)
@@ -1604,244 +1905,324 @@ impl FsService {
             if self.inode_mgr.is_unlinked_file(ino) {
                 if self.inode_mgr.open_handle_count(ino) == 0 {
                     self.inode_mgr.inodes.remove(&ino);
+                    self.inode_mgr.end_write_round(ino);
                     self.buffered_torrents.remove(&ino);
                 }
                 return Ok(());
             }
 
-            // Move the buffered bytes out of the inode instead of cloning the
-            // whole (up to 10 MiB) buffer: the persist thread takes ownership,
-            // and the dispatch side keeps a shared `Arc` handle so a read of
-            // the same `.torrent` still sees its bytes.
-            let Some((name, parent, data)) = self.take_buffered_file(ino) else {
+            // M-1 / C-2.4.4: only the handle that owns this inode's active
+            // write round may judge its buffer, register a delivery or clean
+            // up a rejection. A handle a later open replaced only releases
+            // itself: it must not validate, deliver or clear the newer
+            // round's bytes, nor remove a same-name replacement.
+            if !self.inode_mgr.owns_write_round(ino, fh) {
+                // A handle a later round replaced only releases itself
+                // (C-2.4.4) — except that the last reference to an inode a
+                // rejection took out of the namespace destroys it here
+                // (C-2.4.4: open references keep it only until they close).
+                if self.open_rejected.contains(&ino) && self.inode_mgr.open_handle_count(ino) == 0 {
+                    self.open_rejected.remove(&ino);
+                    self.inode_mgr.inodes.remove(&ino);
+                    self.buffered_torrents.remove(&ino);
+                    self.touch_metadata_index();
+                }
                 return Ok(());
-            };
-            {
-                if name.ends_with(".torrent") {
-                    let source_path = self.inode_mgr.extract_source_path(parent);
-                    let dedup_key = (source_path.clone(), name.clone());
+            }
+            let result = self.finish_owned_round(ino, pending_timeout);
+            // C-2.5.3: a round settles at most once; either way this close
+            // consumed it.
+            self.inode_mgr.end_write_round(ino);
+            return result;
+        }
+        Ok(())
+    }
 
-                    if data.is_empty() {
-                        warn!("Zero-byte torrent file {} removed", name);
-                        // overwriting an existing `metadata/` file
-                        // with empty content removes the metadata inode but
-                        // left the DB row behind, orphaning the
-                        // `data/<seed>.torrent/` mirror.  Wait for an in-flight
-                        // `add_torrent` first so its row lands
-                        // before we delete it, then drop the row + inode.
-                        if let Err(e) =
-                            self.wait_for_pending_add(&dedup_key, pending_timeout, "release")
-                        {
-                            self.restore_buffered_file(ino, data);
-                            return Err(e);
-                        }
-                        if let Err(e) = self.remove_torrent_and_data_state(&source_path, &name) {
-                            self.restore_buffered_file(ino, data);
-                            return Err(e);
-                        }
-                        self.inode_mgr.inodes.remove(&ino);
-                        return Err(FsError::NotFound);
-                    }
+    /// Judge the buffer of `ino`'s active write round: register its delivery
+    /// when the buffer is a valid `.torrent`, clean up the rejection when it is
+    /// not (C-2.4.2, C-2.4.4). The caller owns the round and ends it afterwards.
+    fn finish_owned_round(&mut self, ino: u64, pending_timeout: Duration) -> FsResult<()> {
+        // Move the buffered bytes out of the inode instead of cloning the
+        // whole (up to 10 MiB) buffer: the persist thread takes ownership,
+        // and the dispatch side keeps a shared `Arc` handle so a read of
+        // the same `.torrent` still sees its bytes.
+        let Some((name, parent, data)) = self.take_buffered_file(ino) else {
+            return Ok(());
+        };
+        if !name.ends_with(".torrent") {
+            return Ok(());
+        }
+        let source_path = self.inode_mgr.extract_source_path(parent);
+        let dedup_key = (source_path.clone(), name.clone());
 
-                    if data.len() > MAX_TORRENT_SIZE {
-                        // Defensive guard — unreachable via the public API:
-                        // `write` and `setattr` both cap the buffer at
-                        // MAX_TORRENT_SIZE, so an oversized `cp` fails in
-                        // `write` with EFBIG and lands in the invalid-bencode
-                        // branch below.  Kept (mirroring `flush`'s size guard)
-                        // in case a future path lets the buffer overshoot.
-                        if let Err(e) =
-                            self.wait_for_pending_add(&dedup_key, pending_timeout, "release")
-                        {
-                            self.restore_buffered_file(ino, data);
-                            return Err(e);
-                        }
-                        if let Err(e) = self.remove_torrent_and_data_state(&source_path, &name) {
-                            self.restore_buffered_file(ino, data);
-                            return Err(e);
-                        }
-                        self.inode_mgr.inodes.remove(&ino);
-                        return Ok(());
-                    }
+        // Judged once, so the branches below cannot disagree
+        // about these bytes.
+        let verdict = if data.is_empty() {
+            CloseVerdict::Empty
+        } else if data.len() > MAX_TORRENT_SIZE {
+            CloseVerdict::Oversized
+        } else if TorrentInfo::validate_slice(&data).is_err() {
+            CloseVerdict::Invalid
+        } else {
+            CloseVerdict::Valid
+        };
 
-                    if TorrentInfo::validate_slice(&data).is_err() {
-                        warn!("Torrent {} invalid, removing inode", name);
-                        // same orphan fix + pending-add wait for
-                        // unparseable content (the oversized-`cp` case lands
-                        // here: `write` rejects the tail with EFBIG, leaving
-                        // partial invalid bytes behind).
-                        if let Err(e) =
-                            self.wait_for_pending_add(&dedup_key, pending_timeout, "release")
-                        {
-                            self.restore_buffered_file(ino, data);
-                            return Err(e);
+        // A same-name create or directory may have taken the name
+        // while this inode was hidden. The name then belongs to
+        // that inode, so this close must neither publish its
+        // content nor remove the row the new entry owns — it only
+        // retires itself.
+        if self.open_rejected.contains(&ino) && self.name_owned_by_other(ino, parent, &name) {
+            // C-2.4.4: the name belongs to the replacement now, but this
+            // inode's open references keep their bytes until the last close.
+            if self.inode_mgr.open_handle_count(ino) > 0 {
+                if !data.is_empty() {
+                    self.restore_buffered_file(ino, data);
+                }
+                self.open_rejected.insert(ino);
+                self.touch_metadata_index();
+                warn!(
+                    "Torrent {} now belongs to another inode; keeping this one for its readers",
+                    name
+                );
+                return Ok(());
+            }
+            self.open_rejected.remove(&ino);
+            self.inode_mgr.inodes.remove(&ino);
+            self.buffered_torrents.remove(&ino);
+            self.touch_metadata_index();
+            warn!(
+                "Torrent {} now belongs to another inode; dropping the retry's content",
+                name
+            );
+            return Ok(());
+        }
+        if verdict == CloseVerdict::Empty {
+            warn!("Zero-byte torrent file {} removed", name);
+            // overwriting an existing `metadata/` file
+            // with empty content removes the metadata inode but
+            // left the DB row behind, orphaning the
+            // `data/<seed>.torrent/` mirror.  Wait for an in-flight
+            // `add_torrent` first so its row lands
+            // before we delete it, then drop the row + inode.
+            if let Err(e) = self.wait_for_pending_add(&dedup_key, pending_timeout, "release") {
+                self.restore_buffered_file(ino, data);
+                return Err(e);
+            }
+            if let Err(e) = self.remove_torrent_and_data_state(&source_path, &name) {
+                self.restore_buffered_file(ino, data);
+                return Err(e);
+            }
+            self.retire_rejected_torrent(ino, parent, &name, data);
+            // C-2.4.4: the kernel cached a positive dentry for this
+            // name from the rejected CREATE; leaving it makes an
+            // immediate non-`O_EXCL` same-name retry resolve the
+            // inode just deleted and fail with ENOENT before any
+            // content is read.
+            self.inval_metadata_entry_detached(parent, &name);
+            return Err(FsError::NotFound);
+        }
+
+        if verdict == CloseVerdict::Oversized {
+            // Defensive guard — unreachable via the public API:
+            // `write` and `setattr` both cap the buffer at
+            // MAX_TORRENT_SIZE, so an oversized `cp` fails in
+            // `write` with EFBIG and lands in the invalid-bencode
+            // branch below.  Kept (mirroring `flush`'s size guard)
+            // in case a future path lets the buffer overshoot.
+            if let Err(e) = self.wait_for_pending_add(&dedup_key, pending_timeout, "release") {
+                self.restore_buffered_file(ino, data);
+                return Err(e);
+            }
+            if let Err(e) = self.remove_torrent_and_data_state(&source_path, &name) {
+                self.restore_buffered_file(ino, data);
+                return Err(e);
+            }
+            self.retire_rejected_torrent(ino, parent, &name, data);
+            self.inval_metadata_entry_detached(parent, &name);
+            return Ok(());
+        }
+
+        if verdict == CloseVerdict::Invalid {
+            warn!("Torrent {} invalid, removing inode", name);
+            // same orphan fix + pending-add wait for
+            // unparseable content (the oversized-`cp` case lands
+            // here: `write` rejects the tail with EFBIG, leaving
+            // partial invalid bytes behind).
+            if let Err(e) = self.wait_for_pending_add(&dedup_key, pending_timeout, "release") {
+                self.restore_buffered_file(ino, data);
+                return Err(e);
+            }
+            if let Err(e) = self.remove_torrent_and_data_state(&source_path, &name) {
+                self.restore_buffered_file(ino, data);
+                return Err(e);
+            }
+            self.retire_rejected_torrent(ino, parent, &name, data);
+            self.inval_metadata_entry_detached(parent, &name);
+            return Ok(());
+        }
+
+        // A deferred rejection kept this inode out of the
+        // namespace until its last handle closed; the close is now
+        // valid, so the name reappears with this content.
+        if self.open_rejected.remove(&ino) {
+            self.touch_metadata_index();
+        }
+
+        // An overwrite whose close lands while the previous
+        // content is still being persisted must not be dropped:
+        // wait for the in-flight add to settle (bounded by
+        // C-2.5.5's close-path deadline), then persist this
+        // content on top of it. Returning early here left the
+        // database holding the OLD bytes while `metadata/` showed
+        // the new torrent, so `data/` and a restart disagreed.
+        // C-2.5.5: this wait may time out. The bytes must survive a
+        // recoverable early return — the kernel ignores the
+        // RELEASE error, so dropping them here would lose the new
+        // content permanently and a later close would see an empty
+        // buffer and delete the previously landed source.
+        if let Err(e) = self.wait_for_pending_add(&dedup_key, pending_timeout, "release") {
+            self.restore_buffered_file(ino, data);
+            return Err(e);
+        }
+
+        // Mark the key in-flight, then DROP the lock before
+        // spawning background work. Keyed by
+        // `(source_path, filename)` so same-directory torrents
+        // (root has `source_path == ""`) don't collide. Persistence
+        // + handle registration run detached so the FUSE
+        // dispatcher is never blocked: a DB write failure is
+        // recorded and surfaced as EIO by the next lookup/readdir
+        // of `data/` (the kernel drops the FUSE_RELEASE error).
+        {
+            let mut processing = self.processing_torrents.lock().map_err(|e| {
+                error!("Mutex poisoned in release(): {}", e);
+                FsError::LockPoisoned
+            })?;
+            processing.insert(dedup_key.clone(), ());
+        }
+        // C-2.5.3: this close registered the delivery; the round
+        // settles once and never again.
+        self.metrics.record_delivery();
+        // Lock released here.
+
+        // The inode is NOT removed here: if persistence fails, the
+        // file must remain visible so the user can retry or delete
+        // it, and the failure is recorded for
+        // `lookup`/`readdir` to surface as EIO.  On success the
+        // DB-backed entry supersedes this inode (lookup queries the
+        // DB), so keeping it is harmless.
+        if let Some(ts) = self.torrent_service.clone() {
+            let shared = Arc::new(data);
+            self.buffered_torrents.insert(ino, Arc::clone(&shared));
+            let processing = self.processing_torrents.clone();
+            let processing_cv = self.processing_torrents_cv.clone();
+            let persist_errors = self.persist_errors.clone();
+            let evictions = self.pending_projection_evictions.clone();
+            let versions = self.content_versions.clone();
+            let cancel_sink = self.read_cancel_sink.clone();
+            let cancelled = self.cancelled_reads.clone();
+            let metrics = self.metrics.clone();
+            let notifier = self.notifier.clone();
+            let key = dedup_key.clone();
+            std::thread::spawn(move || {
+                let persisted = match ts.persist_torrent(shared.as_slice(), &source_path, &name) {
+                    Ok(persisted) => {
+                        // Clear any stale failure from a prior
+                        // attempt; this one succeeded.
+                        if let Ok(mut guard) = persist_errors.lock() {
+                            guard.remove(&key);
                         }
-                        if let Err(e) = self.remove_torrent_and_data_state(&source_path, &name) {
-                            self.restore_buffered_file(ino, data);
-                            return Err(e);
+                        // A replacement must settle the old
+                        // content's in-flight reads now, without
+                        // waiting for another FUSE request
+                        // (C-4.5.3): publish the landed content id
+                        // and cancel waiters of any other content,
+                        // then queue the dispatch-side eviction. A
+                        // re-persist of identical bytes changes
+                        // nothing and cancels nothing.
+                        if persisted.content_changed() {
+                            FsService::record_content_published_shared(
+                                &versions,
+                                &cancel_sink,
+                                &cancelled,
+                                &metrics,
+                                persisted.source_id(),
+                                Some(persisted.content_id()),
+                            );
                         }
-                        self.inode_mgr.inodes.remove(&ino);
-                        return Ok(());
-                    }
-
-                    // An overwrite whose close lands while the previous
-                    // content is still being persisted must not be dropped:
-                    // wait for the in-flight add to settle (bounded by
-                    // C-2.5.5's close-path deadline), then persist this
-                    // content on top of it. Returning early here left the
-                    // database holding the OLD bytes while `metadata/` showed
-                    // the new torrent, so `data/` and a restart disagreed.
-                    // C-2.5.5: this wait may time out. The bytes must survive a
-                    // recoverable early return — the kernel ignores the
-                    // RELEASE error, so dropping them here would lose the new
-                    // content permanently and a later close would see an empty
-                    // buffer and delete the previously landed source.
-                    if let Err(e) =
-                        self.wait_for_pending_add(&dedup_key, pending_timeout, "release")
-                    {
-                        self.restore_buffered_file(ino, data);
-                        return Err(e);
-                    }
-
-                    // Mark the key in-flight, then DROP the lock before
-                    // spawning background work. Keyed by
-                    // `(source_path, filename)` so same-directory torrents
-                    // (root has `source_path == ""`) don't collide. Persistence
-                    // + handle registration run detached so the FUSE
-                    // dispatcher is never blocked: a DB write failure is
-                    // recorded and surfaced as EIO by the next lookup/readdir
-                    // of `data/` (the kernel drops the FUSE_RELEASE error).
-                    {
-                        let mut processing = self.processing_torrents.lock().map_err(|e| {
-                            error!("Mutex poisoned in release(): {}", e);
-                            FsError::LockPoisoned
-                        })?;
-                        processing.insert(dedup_key.clone(), ());
-                    }
-                    // Lock released here.
-
-                    // The inode is NOT removed here: if persistence fails, the
-                    // file must remain visible so the user can retry or delete
-                    // it, and the failure is recorded for
-                    // `lookup`/`readdir` to surface as EIO.  On success the
-                    // DB-backed entry supersedes this inode (lookup queries the
-                    // DB), so keeping it is harmless.
-                    if let Some(ts) = self.torrent_service.clone() {
-                        let shared = Arc::new(data);
-                        self.buffered_torrents.insert(ino, Arc::clone(&shared));
-                        let processing = self.processing_torrents.clone();
-                        let processing_cv = self.processing_torrents_cv.clone();
-                        let persist_errors = self.persist_errors.clone();
-                        let evictions = self.pending_projection_evictions.clone();
-                        let versions = self.content_versions.clone();
-                        let cancel_sink = self.read_cancel_sink.clone();
-                        let cancelled = self.cancelled_reads.clone();
-                        let metrics = self.metrics.clone();
-                        let notifier = self.notifier.clone();
-                        let key = dedup_key.clone();
-                        std::thread::spawn(move || {
-                            let persisted =
-                                match ts.persist_torrent(shared.as_slice(), &source_path, &name) {
-                                    Ok(persisted) => {
-                                        // Clear any stale failure from a prior
-                                        // attempt; this one succeeded.
-                                        if let Ok(mut guard) = persist_errors.lock() {
-                                            guard.remove(&key);
-                                        }
-                                        // A replacement must settle the old
-                                        // content's in-flight reads now, without
-                                        // waiting for another FUSE request
-                                        // (C-4.5.3): publish the landed content id
-                                        // and cancel waiters of any other content,
-                                        // then queue the dispatch-side eviction. A
-                                        // re-persist of identical bytes changes
-                                        // nothing and cancels nothing.
-                                        if persisted.content_changed() {
-                                            FsService::record_content_published_shared(
-                                                &versions,
-                                                &cancel_sink,
-                                                &cancelled,
-                                                &metrics,
-                                                persisted.source_id(),
-                                                Some(persisted.content_id()),
-                                            );
-                                        }
-                                        // The new content has landed: queue an
-                                        // eviction of the projection inodes the
-                                        // row superseded, so the dispatch side
-                                        // stops serving the replaced content.
-                                        if let Ok(mut queue) = evictions.lock() {
-                                            if !queue.contains(&key) {
-                                                queue.push(key.clone());
-                                            }
-                                        }
-                                        ts.register_torrent_handle(&persisted);
-                                        Some(persisted)
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to persist torrent {}: {}", name, e);
-                                        // record the failure so the next
-                                        // user-visible lookup/readdir of data/
-                                        // surfaces it as EIO.
-                                        if let Ok(mut guard) = persist_errors.lock() {
-                                            guard.insert(key.clone(), e.to_string());
-                                        }
-                                        None
-                                    }
-                                };
-                            // Clear the key and wake a rename/release blocked
-                            // on this pending add under one lock hold: a notify
-                            // after the guard dropped could land between the
-                            // waiter's predicate check and its wait, and the
-                            // waiter would sleep out the full deadline.
-                            if let Ok(mut guard) = processing.lock() {
-                                guard.remove(&key);
-                                processing_cv.notify_one();
+                        // The new content has landed: queue an
+                        // eviction of the projection inodes the
+                        // row superseded, so the dispatch side
+                        // stops serving the replaced content.
+                        if let Ok(mut queue) = evictions.lock() {
+                            if !queue.contains(&key) {
+                                queue.push(key.clone());
                             }
-                            // Purge the kernel's cached entries for what the
-                            // write replaced. Sent here, never from the drain:
-                            // the notify takes the parent lock the in-flight
-                            // lookup already holds. The key is cleared first so
-                            // no waiter on this add is blocked behind it.
-                            if let Some(persisted) = persisted {
-                                if let Some(Some(sink)) = notifier.get() {
-                                    let (parent_ino, _) =
-                                        FsService::split_data_dir_parent(&source_path);
-                                    notify_inval_entry(sink, parent_ino, &name);
-                                    // Root-level entries of the replaced and
-                                    // the landed content. The kernel holds them
-                                    // under whichever inode it resolved for the
-                                    // seed root: the landed row's, or the
-                                    // pending-window hash when the seed was
-                                    // looked up before the row landed.
-                                    let roots = [
-                                        InodeManager::make_torrent_root_ino(persisted.source_id()),
-                                        InodeManager::make_pending_torrent_ino(&source_path, &name),
-                                    ];
-                                    for root in roots {
-                                        if root == INVALID_INO {
-                                            continue;
-                                        }
-                                        for stale in persisted.changed_root_names() {
-                                            notify_inval_entry(sink, root, stale);
-                                        }
-                                    }
-                                }
+                        }
+                        ts.register_torrent_handle(&persisted);
+                        Some(persisted)
+                    }
+                    Err(e) => {
+                        error!("Failed to persist torrent {}: {}", name, e);
+                        // record the failure so the next
+                        // user-visible lookup/readdir of data/
+                        // surfaces it as EIO.
+                        if let Ok(mut guard) = persist_errors.lock() {
+                            guard.insert(key.clone(), e.to_string());
+                        }
+                        None
+                    }
+                };
+                // Clear the key and wake a rename/release blocked
+                // on this pending add under one lock hold: a notify
+                // after the guard dropped could land between the
+                // waiter's predicate check and its wait, and the
+                // waiter would sleep out the full deadline.
+                if let Ok(mut guard) = processing.lock() {
+                    guard.remove(&key);
+                    processing_cv.notify_one();
+                }
+                // Purge the kernel's cached entries for what the
+                // write replaced. Sent here, never from the drain:
+                // the notify takes the parent lock the in-flight
+                // lookup already holds. The key is cleared first so
+                // no waiter on this add is blocked behind it.
+                if let Some(persisted) = persisted {
+                    if let Some(Some(sink)) = notifier.get() {
+                        let (parent_ino, _) = FsService::split_data_dir_parent(&source_path);
+                        notify_inval_entry(sink, parent_ino, &name);
+                        // Root-level entries of the replaced and
+                        // the landed content. The kernel holds them
+                        // under whichever inode it resolved for the
+                        // seed root: the landed row's, or the
+                        // pending-window hash when the seed was
+                        // looked up before the row landed.
+                        let roots = [
+                            InodeManager::make_torrent_root_ino(persisted.source_id()),
+                            InodeManager::make_pending_torrent_ino(&source_path, &name),
+                        ];
+                        for root in roots {
+                            if root == INVALID_INO {
+                                continue;
                             }
-                        });
-                    } else {
-                        info!(
-                            "Torrent {} received (no DB configured, skipping insert)",
-                            name
-                        );
-                        self.buffered_torrents.insert(ino, Arc::new(data));
-                        if let Ok(mut guard) = self.processing_torrents.lock() {
-                            guard.remove(&dedup_key);
-                            // wake any waiter (defensive; no-DB path).
-                            self.processing_torrents_cv.notify_one();
+                            for stale in persisted.changed_root_names() {
+                                notify_inval_entry(sink, root, stale);
+                            }
                         }
                     }
                 }
+            });
+        } else {
+            info!(
+                "Torrent {} received (no DB configured, skipping insert)",
+                name
+            );
+            self.buffered_torrents.insert(ino, Arc::new(data));
+            if let Ok(mut guard) = self.processing_torrents.lock() {
+                guard.remove(&dedup_key);
+                // wake any waiter (defensive; no-DB path).
+                self.processing_torrents_cv.notify_one();
             }
         }
 
@@ -3405,6 +3786,37 @@ fn is_sparse_file(meta: &std::fs::Metadata, logical_size: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl FsService {
+        /// Test shorthand for the common case: the handle that owns `ino`'s
+        /// write round performs the write (M-1). Tests that exercise ownership
+        /// transfer call `write` with an explicit handle instead.
+        fn write_owned(&mut self, ino: u64, offset: i64, data: &[u8]) -> FsResult<u32> {
+            let fh = match self.inode_mgr.write_round_owner(ino) {
+                Some(owner) => owner,
+                // No active round: this is the (only) handle open on the
+                // inode, exactly how an overwrite through a fresh `open`
+                // reaches the daemon.
+                None => {
+                    let mut open = self
+                        .inode_mgr
+                        .open_files
+                        .iter()
+                        .filter(|(_, open_ino)| **open_ino == ino)
+                        .map(|(fh, _)| *fh);
+                    let only = open.next().unwrap_or_else(|| {
+                        panic!("inode {ino} has no active write round and no open handle")
+                    });
+                    assert!(
+                        open.next().is_none(),
+                        "inode {ino} needs an explicit handle"
+                    );
+                    only
+                }
+            };
+            self.write(ino, fh, offset, data)
+        }
+    }
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -3492,6 +3904,8 @@ mod tests {
             content_versions,
             read_cancel_sink: Arc::new(OnceLock::new()),
             buffered_torrents: HashMap::new(),
+            open_rejected: HashSet::new(),
+            rejected_metadata: Vec::new(),
             pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
         };
         (svc, info_hash, torrent_id, metrics)
@@ -3585,6 +3999,8 @@ mod tests {
             content_versions: Arc::new(Mutex::new(HashMap::new())),
             read_cancel_sink: Arc::new(OnceLock::new()),
             buffered_torrents: HashMap::new(),
+            open_rejected: HashSet::new(),
+            rejected_metadata: Vec::new(),
             pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
         }
     }
@@ -3610,13 +4026,13 @@ mod tests {
         let mut svc = bare_service();
         // DATA_INO (the `data/` root) is a directory → would be EISDIR
         // without the read-only guard, but the guard fires first.
-        let err = svc.write(DATA_INO, 0, b"x").unwrap_err();
+        let err = svc.write(DATA_INO, 0, 0, b"x").unwrap_err();
         assert_eq!(err, FsError::ReadOnlyFileSystem);
 
         // A data file inode (not in `inodes`, only in `data_inodes`) would
         // previously fall through to the `None` arm → `NotFound` → ENOENT.
         let data_file_ino = DATA_FILE_INO_BASE + 1;
-        let err = svc.write(data_file_ino, 0, b"x").unwrap_err();
+        let err = svc.write(data_file_ino, 0, 0, b"x").unwrap_err();
         assert_eq!(err, FsError::ReadOnlyFileSystem);
     }
 
@@ -3674,7 +4090,7 @@ mod tests {
             .expect("create metadata file")
             .attr
             .ino;
-        svc.write(ino, 0, &minimal_torrent_bytes())
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
             .expect("write torrent bytes");
 
         // Truncate to 0 (the O_TRUNC overwrite path) must succeed.
@@ -3692,7 +4108,7 @@ mod tests {
         );
 
         // A subsequent write repopulates from offset 0 (no stale tail).
-        svc.write(ino, 0, &minimal_torrent_bytes())
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
             .expect("rewrite after truncate");
         let file_data = match svc.inode_mgr.inodes.get(&ino) {
             Some(InodeData::File { data, .. }) => data,
@@ -3750,7 +4166,7 @@ mod tests {
     fn truncate_grow_zero_fills_and_reflects_new_size() {
         let mut svc = bare_service();
         let ino = writable_file_ino(&mut svc, "grow.torrent");
-        svc.write(ino, 0, b"AB").expect("write 2 bytes");
+        svc.write_owned(ino, 0, b"AB").expect("write 2 bytes");
 
         // Grow from 2 → 4: the [2..4] region must be zero-filled.
         let attr = svc.setattr(ino, Some(4)).expect("grow truncate");
@@ -3765,7 +4181,7 @@ mod tests {
         assert_eq!(svc.getattr(ino).expect("getattr").size, 4);
 
         // A subsequent write after the grown tail appends normally.
-        svc.write(ino, 4, b"CD").expect("write after grow");
+        svc.write_owned(ino, 4, b"CD").expect("write after grow");
         let data = svc.inode_mgr.inodes.get(&ino).and_then(|d| match d {
             InodeData::File { data, .. } => Some(data.clone()),
             _ => None,
@@ -3802,7 +4218,7 @@ mod tests {
         // First `cp`: create a new file.
         let created = svc.create(METADATA_INO, "debian.torrent").expect("create");
         let ino = created.attr.ino;
-        svc.write(ino, 0, &first).expect("first write");
+        svc.write_owned(ino, 0, &first).expect("first write");
         svc.flush(ino).expect("first flush");
         svc.release(created.fh).expect("first release");
         wait_idle(&svc);
@@ -3822,7 +4238,7 @@ mod tests {
         // Truncate to 0 — the regression: must not return EPERM.
         let attr = svc.setattr(ino, Some(0)).expect("truncate must not EPERM");
         assert_eq!(attr.size, 0);
-        svc.write(ino, 0, &second).expect("overwrite write");
+        svc.write_owned(ino, 0, &second).expect("overwrite write");
         svc.flush(ino).expect("overwrite flush");
         svc.release(fh).expect("overwrite release");
         wait_idle(&svc);
@@ -3855,7 +4271,7 @@ mod tests {
         {
             let mut s = svc.lock().unwrap();
             let created = s.create(METADATA_INO, "debian.torrent").expect("create");
-            s.write(created.attr.ino, 0, &minimal_torrent_bytes())
+            s.write(created.attr.ino, created.fh, 0, &minimal_torrent_bytes())
                 .expect("prime write");
             s.release(created.fh).expect("prime release");
         }
@@ -3884,7 +4300,7 @@ mod tests {
                     let fh = match s.open(ino).expect("open") {
                         OpenOutcome { fh, .. } => fh,
                     };
-                    s.write(ino, 0, &payload).expect("write");
+                    s.write(ino, fh, 0, &payload).expect("write");
                     s.flush(ino).expect("flush");
                     s.release(fh).expect("release");
                 }
@@ -3939,14 +4355,14 @@ mod tests {
     fn stats_write_returns_eperm() {
         let mut svc = bare_service();
 
-        let err = svc.write(STATS_INO, 0, b"x").unwrap_err();
+        let err = svc.write(STATS_INO, 0, 0, b"x").unwrap_err();
         assert_eq!(err, FsError::NotPermitted);
 
         // A derived stats inode is not part of the read-only projection; it
         // must be classified as stats and rejected with EPERM, never EROFS.
         let stats_ino = InodeManager::make_stats_ino(DATA_INO);
         assert!(InodeManager::is_stats_ino(stats_ino));
-        let err = svc.write(stats_ino, 0, b"x").unwrap_err();
+        let err = svc.write(stats_ino, 0, 0, b"x").unwrap_err();
         assert_eq!(err, FsError::NotPermitted);
     }
 
@@ -4210,7 +4626,7 @@ mod tests {
     fn write_rejects_negative_offset() {
         let mut svc = bare_service();
         let ino = writable_file_ino(&mut svc, "f.torrent");
-        let err = svc.write(ino, -1, b"x").unwrap_err();
+        let err = svc.write_owned(ino, -1, b"x").unwrap_err();
         assert_eq!(err, FsError::InvalidArgument);
         // No partial allocation: the file is still empty.
         assert_eq!(
@@ -4229,7 +4645,7 @@ mod tests {
         let mut svc = bare_service();
         let ino = writable_file_ino(&mut svc, "big.torrent");
         let over = MAX_TORRENT_SIZE as i64 + 1;
-        let err = svc.write(ino, over, b"x").unwrap_err();
+        let err = svc.write_owned(ino, over, b"x").unwrap_err();
         assert!(matches!(err, FsError::FileTooLarge(_)));
         // Buffer untouched.
         assert!(svc
@@ -4252,7 +4668,7 @@ mod tests {
         // Offset alone is within the limit, but offset + 2 pushes end past
         // it — no pre-seeded data needed.
         let base = MAX_TORRENT_SIZE - 1;
-        let err = svc.write(ino, base as i64, b"xy").unwrap_err();
+        let err = svc.write_owned(ino, base as i64, b"xy").unwrap_err();
         assert!(matches!(err, FsError::FileTooLarge(_)));
     }
 
@@ -4265,7 +4681,7 @@ mod tests {
         let ino = writable_file_ino(&mut svc, "max.torrent");
         // MAX_TORRENT_SIZE bytes from offset 0 → end == MAX_TORRENT_SIZE.
         let payload = vec![0u8; MAX_TORRENT_SIZE];
-        let n = svc.write(ino, 0, &payload).expect("write at limit");
+        let n = svc.write_owned(ino, 0, &payload).expect("write at limit");
         assert_eq!(n, MAX_TORRENT_SIZE as u32);
         assert_eq!(
             svc.inode_mgr.inodes.get(&ino).and_then(|d| match d {
@@ -4282,7 +4698,7 @@ mod tests {
     fn write_at_positive_offset_grows_with_gap() {
         let mut svc = bare_service();
         let ino = writable_file_ino(&mut svc, "gap.torrent");
-        let n = svc.write(ino, 4, b"AB").expect("write ok");
+        let n = svc.write_owned(ino, 4, b"AB").expect("write ok");
         assert_eq!(n, 2);
         let data = svc.inode_mgr.inodes.get(&ino).and_then(|d| match d {
             InodeData::File { data, .. } => Some(data.clone()),
@@ -4300,7 +4716,7 @@ mod tests {
         let ino = writable_file_ino(&mut svc, "big.torrent");
         // Far beyond MAX_TORRENT_SIZE but still a valid positive i64.
         let huge = MAX_TORRENT_SIZE as i64 * 2;
-        let err = svc.write(ino, huge, b"x").unwrap_err();
+        let err = svc.write_owned(ino, huge, b"x").unwrap_err();
         assert!(matches!(err, FsError::FileTooLarge(_)));
         // No allocation happened.
         assert!(svc
@@ -4973,7 +5389,7 @@ mod tests {
         // `cp` overwrites it with different torrent bytes and closes the
         // handle. The inode now carries the NEW bytes but keeps the name.
         let (ino, fh) = create_torrent_file(&mut svc, "a.torrent");
-        svc.write(ino, 0, &minimal_torrent_bytes())
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
             .expect("write ok");
         svc.release(fh).expect("release ok");
 
@@ -6008,6 +6424,8 @@ mod tests {
             content_versions,
             read_cancel_sink: Arc::new(OnceLock::new()),
             buffered_torrents: HashMap::new(),
+            open_rejected: HashSet::new(),
+            rejected_metadata: Vec::new(),
             pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
         }
     }
@@ -6047,6 +6465,8 @@ mod tests {
             content_versions,
             read_cancel_sink: Arc::new(OnceLock::new()),
             buffered_torrents: HashMap::new(),
+            open_rejected: HashSet::new(),
+            rejected_metadata: Vec::new(),
             pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
         };
         (svc, cache_dir)
@@ -6154,7 +6574,8 @@ mod tests {
     fn persisted_content_changed_distinguishes_overwrite_from_first_persist() {
         let mut svc = service_with_db();
         let (ino, fh) = create_torrent_file(&mut svc, "identity.torrent");
-        svc.write(ino, 0, &minimal_torrent_bytes()).expect("write");
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
+            .expect("write");
         svc.flush(ino).expect("flush");
         svc.release(fh).expect("release");
         wait_for_processing_empty(&svc);
@@ -6198,7 +6619,7 @@ mod tests {
         let mut svc = service_with_db();
         let bytes = minimal_torrent_bytes();
         let (ino, fh) = create_torrent_file(&mut svc, "shared.torrent");
-        svc.write(ino, 0, &bytes).expect("write");
+        svc.write_owned(ino, 0, &bytes).expect("write");
         let original_ptr = match svc.inode_mgr.inodes.get(&ino) {
             Some(InodeData::File { data, .. }) => data.as_ptr(),
             _ => panic!("created inode must be a file"),
@@ -6266,7 +6687,8 @@ mod tests {
 
         // First landing: a new source has nothing to cancel.
         let (ino, fh) = create_torrent_file(&mut svc, "cancel.torrent");
-        svc.write(ino, 0, &minimal_torrent_bytes()).expect("write");
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
+            .expect("write");
         svc.flush(ino).expect("flush");
         svc.release(fh).expect("first release");
         wait_for_processing_empty(&svc);
@@ -6309,7 +6731,7 @@ mod tests {
         let different = minimal_torrent_named("bar");
         let fh = svc.open(entry.ino).expect("open for overwrite").fh;
         svc.setattr(entry.ino, Some(0)).expect("truncate");
-        svc.write(entry.ino, 0, &different)
+        svc.write_owned(entry.ino, 0, &different)
             .expect("overwrite write");
         svc.flush(entry.ino).expect("flush");
         svc.release(fh).expect("overwrite release");
@@ -6554,7 +6976,7 @@ mod tests {
 
         // Land content A through the kernel's real write→release path.
         let (ino, fh) = create_torrent_file(&mut svc, "identity.torrent");
-        svc.write(ino, 0, &minimal_torrent_bytes())
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
             .expect("write A");
         svc.flush(ino).expect("flush A");
         svc.release(fh).expect("release A");
@@ -6986,12 +7408,1493 @@ mod tests {
         let mut svc = service_with_db();
         let (ino, fh) = create_torrent_file(&mut svc, "bad.torrent");
         // Write garbage that is non-empty but not a valid torrent.
-        svc.write(ino, 0, b"not a torrent").expect("write ok");
+        svc.write_owned(ino, 0, b"not a torrent").expect("write ok");
 
         svc.release(fh).expect("release ok");
 
         assert!(!svc.inode_mgr.inodes.contains_key(&ino));
         assert!(svc.processing_torrents.lock().unwrap().is_empty());
+    }
+
+    /// C-2.4.4: every rejection in `release` must also drop the kernel's cached
+    /// `metadata/` dentry for the rejected name. That dentry was cached as
+    /// positive when CREATE answered and points at the inode the rejection just
+    /// deleted, so without this invalidation an immediate non-`O_EXCL`
+    /// same-name retry resolves the dead inode and fails with ENOENT before the
+    /// daemon ever sees the retry's content.
+    #[test]
+    fn release_rejection_invalidates_the_metadata_entry() {
+        let mut svc = service_with_db();
+        let recorder = RecordingInvalidator::new();
+        svc.notifier.set(Some(recorder.clone())).ok();
+
+        let (_, fh) = create_torrent_file(&mut svc, "empty.torrent");
+        let err = svc.release(fh).expect_err("empty release should ENOENT");
+        assert_eq!(err, FsError::NotFound);
+        assert_eq!(
+            wait_for_invalidations(&recorder, 2),
+            vec![
+                (DATA_INO, "empty.torrent".to_string()),
+                (METADATA_INO, "empty.torrent".to_string()),
+            ],
+            "the empty-content rejection must drop the data/ and metadata dentries"
+        );
+        assert_ne!(
+            recorder.thread_of(METADATA_INO, "empty.torrent"),
+            Some(std::thread::current().id()),
+            "the metadata invalidation must run off the dispatch thread"
+        );
+
+        let (ino, fh) = create_torrent_file(&mut svc, "bad.torrent");
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
+        svc.release(fh).expect("release invalid");
+        assert_eq!(
+            wait_for_invalidations(&recorder, 4),
+            vec![
+                (DATA_INO, "empty.torrent".to_string()),
+                (METADATA_INO, "empty.torrent".to_string()),
+                (DATA_INO, "bad.torrent".to_string()),
+                (METADATA_INO, "bad.torrent".to_string()),
+            ],
+            "the non-bencode rejection must drop the data/ and metadata dentries"
+        );
+
+        // The oversized buffer is unreachable through `write`/`setattr` (both
+        // cap at `MAX_TORRENT_SIZE`), so seed the inode directly.
+        let (ino, fh) = create_torrent_file(&mut svc, "huge.torrent");
+        match svc.inode_mgr.inodes.get_mut(&ino) {
+            Some(InodeData::File { data, .. }) => data.resize(MAX_TORRENT_SIZE + 1, 0),
+            other => panic!("expected a file inode, got {other:?}"),
+        }
+        svc.release(fh).expect("release oversized");
+        assert_eq!(
+            wait_for_invalidations(&recorder, 6),
+            vec![
+                (DATA_INO, "empty.torrent".to_string()),
+                (METADATA_INO, "empty.torrent".to_string()),
+                (DATA_INO, "bad.torrent".to_string()),
+                (METADATA_INO, "bad.torrent".to_string()),
+                (DATA_INO, "huge.torrent".to_string()),
+                (METADATA_INO, "huge.torrent".to_string()),
+            ],
+            "the oversized rejection must drop the data/ and metadata dentries"
+        );
+    }
+
+    /// C-2.4.4: the first same-name retry may reach the daemon before the
+    /// rejection's entry invalidation (the kernel's `RELEASE` is a background
+    /// request), so the daemon must not answer that open with `ENOENT` on the
+    /// inode it just deleted. With no invalidator wired at all — the
+    /// notification never arrives — the truncating open rebuilds the rejected
+    /// inode and the verdict stays with the retry's content.
+    #[test]
+    fn rejected_retry_is_judged_by_content_without_the_notification() {
+        let mut svc = service_with_db();
+        let name = "retry.torrent";
+
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
+        svc.release(fh).expect("invalid release");
+        assert!(!svc.inode_mgr.inodes.contains_key(&ino));
+
+        // The rejected name stays absent to every namespace operation.
+        assert!(svc.lookup(METADATA_INO, name).expect("lookup").is_none());
+        assert_eq!(svc.getattr(ino).unwrap_err(), FsError::NotFound);
+        // A plain open is not a rewrite and keeps failing on the dead inode.
+        assert_eq!(
+            svc.open_file(ino, OpenMode::Plain).unwrap_err(),
+            FsError::NotFound
+        );
+
+        // The truncating retry rebuilds the inode and is judged by content,
+        // but the rebuild alone publishes nothing: the name stays absent until
+        // a close finds valid content.
+        let fh = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("the truncating retry must reach the content check")
+            .fh;
+        assert!(
+            svc.lookup(METADATA_INO, name).expect("lookup").is_none(),
+            "rebuilding the inode must not bring the rejected name back"
+        );
+        svc.setattr(ino, Some(0)).expect("O_TRUNC");
+        svc.write_owned(ino, 0, b"still not a torrent")
+            .expect("write bad");
+        assert!(
+            matches!(svc.flush(ino).unwrap_err(), FsError::CorruptTorrent(_)),
+            "the invalid retry must be rejected at close"
+        );
+        svc.release(fh).expect("invalid retry release");
+
+        // The next retry with valid content is accepted and persists.
+        let fh = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("valid retry open")
+            .fh;
+        svc.setattr(ino, Some(0)).expect("O_TRUNC");
+        let bytes = minimal_torrent_named("retried");
+        svc.write_owned(ino, 0, &bytes).expect("write valid");
+        svc.flush(ino).expect("valid content");
+        svc.release(fh).expect("valid release");
+        wait_for_processing_empty(&svc);
+
+        let row = svc
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_torrent_by_filename_and_source_path(name, "")
+            .expect("db query")
+            .expect("the accepted retry must persist a row");
+        assert_eq!(row.torrent_data.as_deref(), Some(bytes.as_slice()));
+        assert!(
+            svc.lookup(DATA_INO, name).expect("lookup").is_some(),
+            "the accepted retry must project"
+        );
+    }
+
+    /// C-2.4.4: the kernel runs `RELEASE` in the background, so a same-name
+    /// rewrite can open the rejected inode first and write part of its content
+    /// before the old close lands. That late close must neither delete the
+    /// inode nor judge a half-written payload, and the retry's own close must
+    /// persist exactly the bytes the retry wrote — not only the part that
+    /// happened to arrive after the late close.
+    #[test]
+    fn late_rejection_keeps_the_rewrite_bytes_it_cannot_judge() {
+        let mut svc = service_with_db();
+        let name = "reordered.torrent";
+
+        let (ino, old_fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
+
+        // The rewrite opens the still-alive inode before the old close runs
+        // and writes the first half of its not-yet-parseable content.
+        let retry_fh = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("rewrite open")
+            .fh;
+        let bytes = minimal_torrent_named("reordered");
+        let split = bytes.len() / 2;
+        svc.write_owned(ino, 0, &bytes[..split])
+            .expect("rewrite first half");
+
+        // The old `RELEASE` arrives now. C-2.4.4 / M-1: a replaced handle only
+        // releases itself — it does not validate, deliver or clear the retry's
+        // bytes, and it leaves the name where the retry put it.
+        svc.release(old_fh).expect("late rejection release");
+        assert!(
+            svc.inode_mgr.open_handle_count(ino) > 0,
+            "the retry's handle must survive the late rejection"
+        );
+        assert_eq!(
+            svc.inode_mgr.write_round_owner(ino),
+            Some(retry_fh),
+            "the retry keeps the round"
+        );
+        assert_eq!(
+            svc.lookup(METADATA_INO, name)
+                .expect("lookup")
+                .map(|e| e.ino),
+            Some(ino),
+            "the name still resolves to the retrying inode"
+        );
+        match svc.inode_mgr.inodes.get(&ino) {
+            Some(InodeData::File { data, .. }) => assert_eq!(
+                data.len(),
+                split,
+                "the late close must leave the retry's bytes in place"
+            ),
+            other => panic!("expected the retry's file inode, got {other:?}"),
+        }
+        assert_delivery(&mut svc, name, None);
+
+        // The second half completes the payload, but the retry has not closed:
+        // nothing may be delivered yet.
+        svc.write(ino, retry_fh, split as i64, &bytes[split..])
+            .expect("rewrite second half");
+        svc.flush_owned(ino, retry_fh).expect("valid retry content");
+        assert!(
+            svc.lookup(DATA_INO, name).expect("lookup").is_none(),
+            "the complete payload must not project before the retry closes"
+        );
+        assert_delivery(&mut svc, name, None);
+
+        // The retry's own close delivers the whole torrent.
+        svc.release(retry_fh).expect("valid retry release");
+        wait_for_processing_empty(&svc);
+
+        let row = svc
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_torrent_by_filename_and_source_path(name, "")
+            .expect("db query")
+            .expect("the retry accepted after the late rejection must persist");
+        assert_eq!(row.torrent_data.as_deref(), Some(bytes.as_slice()));
+        assert!(
+            svc.lookup(DATA_INO, name).expect("lookup").is_some(),
+            "the accepted retry must project"
+        );
+    }
+
+    /// C-2.4.4: the retry can finish its whole payload before the old close
+    /// lands. That close still carries bytes another handle wrote, so it must
+    /// deliver nothing: no row, no projection until the retry's own close,
+    /// which then delivers exactly those bytes.
+    #[test]
+    fn late_close_does_not_deliver_a_complete_rewrite() {
+        let mut svc = service_with_db();
+        let name = "complete-rewrite.torrent";
+
+        let (ino, old_fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
+
+        let retry_fh = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("rewrite open")
+            .fh;
+        let bytes = minimal_torrent_named("complete");
+        svc.write_owned(ino, 0, &bytes)
+            .expect("rewrite writes the payload");
+        svc.flush(ino).expect("valid retry content");
+
+        svc.release(old_fh).expect("late rejection release");
+        wait_for_processing_empty(&svc);
+        assert_delivery(&mut svc, name, None);
+        assert!(
+            svc.lookup(DATA_INO, name).expect("lookup").is_none(),
+            "the late close must not deliver the rewrite it did not write"
+        );
+
+        svc.release(retry_fh).expect("retry close");
+        wait_for_processing_empty(&svc);
+        assert_delivery(&mut svc, name, Some(&bytes));
+    }
+
+    /// Whether the daemon has delivered `name`: the row's bytes, or `None` when
+    /// no row exists. The projection must follow the row exactly, so a
+    /// pending-but-undelivered write has neither.
+    fn delivered_bytes(svc: &mut FsService, name: &str) -> Option<Vec<u8>> {
+        assert_eq!(
+            svc.lookup(DATA_INO, name).expect("lookup").is_some(),
+            svc.db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .get_torrent_by_filename_and_source_path(name, "")
+                .expect("db query")
+                .is_some(),
+            "the data/ projection must follow the delivered row"
+        );
+        svc.db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_torrent_by_filename_and_source_path(name, "")
+            .expect("db query")
+            .map(|row| row.torrent_data.unwrap_or_default())
+    }
+
+    fn assert_delivery(svc: &mut FsService, name: &str, expected: Option<&[u8]>) {
+        match (delivered_bytes(svc, name), expected) {
+            (None, None) => {}
+            (Some(actual), Some(expected)) => assert_eq!(
+                actual.as_slice(),
+                expected,
+                "the delivered row must carry this content"
+            ),
+            (actual, expected) => panic!(
+                "delivery mismatch for {name}: got {:?}, expected {:?}",
+                actual.map(|bytes| bytes.len()),
+                expected.map(|bytes| bytes.len())
+            ),
+        }
+    }
+
+    /// C-2.5.3 / M-1: the writer's own close starts the delivery even while a
+    /// read-only handle still holds the inode. The reader's close changes
+    /// nothing — not the name, the bytes, the projection or the registration.
+    #[test]
+    fn writer_close_with_a_reader_open_still_delivers() {
+        let mut svc = service_with_db();
+        let name = "writer-and-reader.torrent";
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        let bytes = minimal_torrent_named("alpha");
+        svc.write_owned(ino, 0, &bytes).expect("write");
+        svc.flush_owned(ino, fh).expect("valid content");
+        let reader = svc.open_file(ino, OpenMode::Plain).expect("read handle").fh;
+
+        svc.release(fh).expect("writer close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(
+            svc.metrics.deliveries_registered(),
+            1,
+            "the writer's close must register the delivery once"
+        );
+        assert_single_entry(&mut svc, name, ino);
+        assert_delivery(&mut svc, name, Some(&bytes));
+        match svc
+            .read(ino, 0, bytes.len() as u32)
+            .expect("read through the reader's handle")
+        {
+            ReadOutcome::Ready(read) => assert_eq!(read, bytes),
+            _ => panic!("a metadata read must be ready"),
+        }
+
+        svc.release(reader).expect("reader close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(
+            svc.metrics.deliveries_registered(),
+            1,
+            "a reader's close must not register again"
+        );
+        assert_single_entry(&mut svc, name, ino);
+        assert_delivery(&mut svc, name, Some(&bytes));
+    }
+
+    /// M-1 / C-2.4.2 / TC-ingest-06 「不取得归属的操作」: a read-only open, a
+    /// zero-length write and an `EFBIG` write leave the round with its writer.
+    #[test]
+    fn zero_length_and_failed_writes_do_not_take_the_round() {
+        let mut svc = service_with_db();
+        let name = "not-acquired.torrent";
+        let (ino, writer) = create_torrent_file(&mut svc, name);
+        let bytes = minimal_torrent_named("alpha");
+        svc.write_owned(ino, 0, &bytes).expect("write");
+
+        let reader = svc.open_file(ino, OpenMode::Plain).expect("read handle").fh;
+        assert_eq!(
+            svc.write(ino, reader, 0, b"").expect("zero-length write"),
+            0
+        );
+        assert!(matches!(
+            svc.write(ino, reader, MAX_TORRENT_SIZE as i64, b"x")
+                .unwrap_err(),
+            FsError::FileTooLarge(_)
+        ));
+        assert_eq!(
+            svc.inode_mgr.write_round_owner(ino),
+            Some(writer),
+            "none of these operations may take the round"
+        );
+
+        svc.flush_owned(ino, writer).expect("valid content");
+        svc.release(writer).expect("writer close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+        assert_delivery(&mut svc, name, Some(&bytes));
+
+        svc.release(reader).expect("reader close");
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+        assert_single_entry(&mut svc, name, ino);
+        assert_delivery(&mut svc, name, Some(&bytes));
+    }
+
+    /// M-1 / C-2.4.2: only the owning handle's `FLUSH` validates the buffer and
+    /// records the rejection; a replaced handle has nothing to report.
+    #[test]
+    fn non_owner_flush_does_not_validate() {
+        let mut svc = service_with_db();
+        let name = "flush-owner.torrent";
+        let (ino, replaced) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
+        let retry = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("retry open")
+            .fh;
+        svc.write(ino, retry, 0, b"still not a torrent")
+            .expect("retry write");
+
+        assert!(
+            svc.flush_owned(ino, replaced).is_ok(),
+            "a replaced handle must not report the retry's buffer"
+        );
+        assert!(matches!(
+            svc.flush_owned(ino, retry).unwrap_err(),
+            FsError::CorruptTorrent(_)
+        ));
+
+        svc.release(replaced).expect("late close");
+        assert_delivery(&mut svc, name, None);
+        svc.release(retry).expect("retry close");
+        assert_delivery(&mut svc, name, None);
+    }
+
+    /// One name resolves to one inode: `readdir` lists it once and `lookup`
+    /// answers with the surviving inode.
+    fn assert_single_entry(svc: &mut FsService, name: &str, expected_ino: u64) {
+        let listed = svc.readdir(METADATA_INO, 0).expect("readdir");
+        assert_eq!(
+            listed.iter().filter(|entry| entry.name == name).count(),
+            1,
+            "one name must resolve to one directory entry"
+        );
+        let entry = svc
+            .lookup(METADATA_INO, name)
+            .expect("lookup")
+            .expect("the name must resolve");
+        assert_eq!(
+            entry.ino, expected_ino,
+            "the surviving inode must own the name"
+        );
+    }
+
+    /// The file table a fixture declares: `(path below the torrent root, size)`
+    /// sorted, so a projection can be compared entry by entry.
+    fn fixture_file_table(bytes: &[u8]) -> Vec<(String, u64)> {
+        let info = TorrentInfo::from_bytes(bytes.to_vec()).expect("parse the fixture torrent");
+        let mut files: Vec<(String, u64)> = info
+            .files()
+            .expect("the fixture must declare a file table")
+            .into_iter()
+            .map(|file| (file.path, file.size))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The file table the `data/` projection of `name` serves right now,
+    /// relative to the torrent root and sorted. The traversal uses the same
+    /// `lookup`/`readdir` the adapter does, so it covers the temporary
+    /// projection of a delivery that has not landed yet as well.
+    fn projection_file_table(svc: &mut FsService, name: &str) -> Vec<(String, u64)> {
+        let root = svc
+            .lookup(DATA_INO, name)
+            .expect("projection lookup")
+            .unwrap_or_else(|| panic!("{name} must project"))
+            .ino;
+        let mut table = Vec::new();
+        collect_projection_files(svc, root, "", &mut table);
+        table.sort();
+        table
+    }
+
+    fn collect_projection_files(
+        svc: &mut FsService,
+        dir: u64,
+        prefix: &str,
+        table: &mut Vec<(String, u64)>,
+    ) {
+        for entry in svc.readdir(dir, 0).expect("projection readdir") {
+            // "." / ".." and the virtual `.stats` file are not the seed's
+            // declared file table.
+            if entry.name == "." || entry.name == ".." || entry.name == ".stats" {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            match entry.kind {
+                FileKind::Directory => collect_projection_files(svc, entry.ino, &path, table),
+                FileKind::RegularFile => {
+                    let size = svc.getattr(entry.ino).expect("projection attr").size;
+                    table.push((path, size));
+                }
+            }
+        }
+    }
+
+    /// A service whose reads and writes use two connections on one on-disk
+    /// database. A test can hold the writer's connection to keep a delivery
+    /// from landing while the reads still answer from the other one.
+    fn service_with_split_db(dir: &tempfile::TempDir) -> (FsService, Arc<Mutex<Database>>) {
+        let path = dir.path().join("metadata.db");
+        let db_read = Arc::new(Mutex::new(Database::open(&path).expect("open read db")));
+        let db_write = Arc::new(Mutex::new(Database::open(&path).expect("open write db")));
+        let torrent_service = TorrentService::new(db_write.clone(), None);
+        let mut svc = service_with_db();
+        svc.content_versions = torrent_service.content_versions();
+        svc.db = Some(db_read);
+        svc.torrent_service = Some(torrent_service);
+        (svc, db_write)
+    }
+
+    /// M-1 / TC-ingest-06 「非截断覆写与归属转移」: the handle that wrote the last
+    /// bytes of the overwrite owns the round. The earlier writer's close still
+    /// shows the delivered V1; only the owner's close registers V2.
+    #[test]
+    fn non_truncating_overwrite_delivers_from_the_writing_handle() {
+        let mut svc = service_with_db();
+        let name = "overwrite.torrent";
+        let v1 = minimal_torrent_named("alpha");
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, &v1).expect("v1 write");
+        svc.release(fh).expect("v1 close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+
+        let v2 = minimal_torrent_named("bravo");
+        let first = svc.open(ino).expect("first writer").fh;
+        let second = svc.open(ino).expect("second writer").fh;
+        let tail = v2.len() / 2;
+        svc.write(ino, first, 0, &v2[..tail]).expect("first half");
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), Some(first));
+        svc.write(ino, second, tail as i64, &v2[tail..])
+            .expect("second half");
+        assert_eq!(
+            svc.inode_mgr.write_round_owner(ino),
+            Some(second),
+            "the handle that wrote last owns the round"
+        );
+
+        svc.flush_owned(ino, second).expect("v2 content");
+        svc.release(first).expect("first close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(
+            svc.metrics.deliveries_registered(),
+            1,
+            "a replaced writer must not register"
+        );
+        assert_delivery(&mut svc, name, Some(&v1));
+
+        svc.release(second).expect("owner close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 2);
+        assert_delivery(&mut svc, name, Some(&v2));
+    }
+
+    /// M-1 / TC-ingest-06 「删除与轮次替换」: a truncating reopen starts a fresh
+    /// round on the same inode. The older writer's close neither delivers nor
+    /// clears it; the newest handle's close registers its own buffer.
+    #[test]
+    fn truncating_reopen_replaces_the_write_round() {
+        let mut svc = service_with_db();
+        let name = "replaced-round.torrent";
+        let v1 = minimal_torrent_named("alpha");
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, &v1).expect("v1 write");
+        svc.release(fh).expect("v1 close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+
+        let older = svc.open(ino).expect("older writer").fh;
+        svc.write(ino, older, 0, b"x").expect("older write");
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), Some(older));
+
+        let v3 = minimal_torrent_named("bravo");
+        let third = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("truncating reopen")
+            .fh;
+        svc.write(ino, third, 0, &v3).expect("v3 write");
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), Some(third));
+
+        svc.release(older).expect("older close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+        assert_delivery(&mut svc, name, Some(&v1));
+
+        svc.flush_owned(ino, third).expect("v3 content");
+        svc.release(third).expect("third close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 2);
+        assert_delivery(&mut svc, name, Some(&v3));
+    }
+
+    /// C-2.5.2 / M-1: `unlink` ends the active round. The still-open writer's
+    /// close neither revives the name nor registers a delivery.
+    #[test]
+    fn unlink_ends_the_active_write_round() {
+        let mut svc = service_with_db();
+        let name = "unlinked-round.torrent";
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        let bytes = minimal_torrent_named("alpha");
+        svc.write_owned(ino, 0, &bytes).expect("write");
+        svc.unlink(METADATA_INO, name).expect("unlink");
+        assert!(svc.inode_mgr.write_round_owner(ino).is_none());
+
+        svc.release(fh).expect("close after unlink");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 0);
+        assert!(svc.lookup(METADATA_INO, name).expect("lookup").is_none());
+        assert_delivery(&mut svc, name, None);
+    }
+
+    /// M-1 removal row / C-2.5.2: after `unlink` or an overwrite rename, a
+    /// handle that outlives the name cannot take a new write round. Its
+    /// `FLUSH` and `RELEASE` settle nothing, and the last close recycles the
+    /// round with the inode.
+    #[test]
+    fn removed_name_cannot_take_a_new_round() {
+        let mut svc = service_with_db();
+        let unlinked = "removed-round.torrent";
+        let (ino, fh) = create_torrent_file(&mut svc, unlinked);
+        svc.write_owned(ino, 0, &minimal_torrent_named("alpha"))
+            .expect("write");
+        svc.unlink(METADATA_INO, unlinked).expect("unlink");
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), None);
+
+        assert_eq!(
+            svc.write(ino, fh, 0, b"later")
+                .expect("a write after the removal still lands in the buffer"),
+            5
+        );
+        assert_eq!(
+            svc.inode_mgr.write_round_owner(ino),
+            None,
+            "a removed name must not take a new round"
+        );
+        svc.flush_owned(ino, fh).expect("flush after unlink");
+        svc.release(fh).expect("close after unlink");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 0);
+        assert!(
+            !svc.inode_mgr.inodes.contains_key(&ino),
+            "the last close recycles the unlinked inode"
+        );
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), None);
+        assert_delivery(&mut svc, unlinked, None);
+
+        // The overwrite rename removes its target the same way: its still-open
+        // handle may not settle anything either.
+        let target = "overwritten.torrent";
+        let (old_ino, old_fh) = create_torrent_file(&mut svc, target);
+        svc.write_owned(old_ino, 0, &minimal_torrent_named("old"))
+            .expect("old write");
+        let (new_ino, new_fh) = create_torrent_file(&mut svc, "incoming.torrent");
+        let replacement = minimal_torrent_named("new");
+        svc.write_owned(new_ino, 0, &replacement)
+            .expect("incoming write");
+        svc.release(new_fh).expect("incoming close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+
+        svc.rename(METADATA_INO, "incoming.torrent", METADATA_INO, target)
+            .expect("overwrite rename");
+        assert_eq!(svc.inode_mgr.write_round_owner(old_ino), None);
+
+        assert_eq!(
+            svc.write(old_ino, old_fh, 0, b"later")
+                .expect("a write through the replaced handle still lands"),
+            5
+        );
+        assert_eq!(
+            svc.inode_mgr.write_round_owner(old_ino),
+            None,
+            "an overwritten name must not take a new round"
+        );
+        svc.flush_owned(old_ino, old_fh)
+            .expect("flush after rename");
+        svc.release(old_fh).expect("close after rename");
+        wait_for_processing_empty(&svc);
+        assert_eq!(
+            svc.metrics.deliveries_registered(),
+            1,
+            "the replaced handle must not register a delivery"
+        );
+        assert!(!svc.inode_mgr.inodes.contains_key(&old_ino));
+        assert_eq!(svc.inode_mgr.write_round_owner(old_ino), None);
+        assert_single_entry(&mut svc, target, new_ino);
+        assert_delivery(&mut svc, target, Some(&replacement));
+    }
+
+    /// C-2.4.4 reference lifetime: when the retry's close finds the name owned
+    /// by a replacement inode, the replaced inode still lives for the reader
+    /// that opened it — and keeps those bytes — until the last close.
+    #[test]
+    fn replaced_name_keeps_the_old_inode_for_its_reader() {
+        let mut svc = service_with_db();
+        let name = "replaced-name.torrent";
+        let (ino, writer) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("bad write");
+        // The reader opens the name while it is still visible, so it survives
+        // the rejection as an open reference.
+        let reader = svc.open_file(ino, OpenMode::Plain).expect("reader open").fh;
+        svc.release(writer).expect("rejection");
+        assert_delivery(&mut svc, name, None);
+
+        let retry = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("retry open")
+            .fh;
+        let bytes = minimal_torrent_named("rebuilt");
+        svc.write(ino, retry, 0, &bytes).expect("retry write");
+        svc.flush_owned(ino, retry).expect("valid retry");
+
+        // Another inode takes the name while this one is still hidden.
+        let (new_ino, new_fh) = create_torrent_file(&mut svc, name);
+        svc.release(retry).expect("retry close");
+        wait_for_processing_empty(&svc);
+
+        assert_eq!(svc.metrics.deliveries_registered(), 0);
+        assert!(
+            svc.inode_mgr.inodes.contains_key(&ino),
+            "the reader keeps the replaced inode"
+        );
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), None);
+        match svc.read(ino, 0, bytes.len() as u32).expect("reader read") {
+            ReadOutcome::Ready(read) => assert_eq!(read, bytes),
+            _ => panic!("a metadata read must be ready"),
+        }
+        assert_single_entry(&mut svc, name, new_ino);
+        assert_delivery(&mut svc, name, None);
+
+        // The replacement owns the name, its row and its projection.
+        let new_bytes = minimal_torrent_named("replacement");
+        svc.write_owned(new_ino, 0, &new_bytes)
+            .expect("replacement write");
+        svc.release(new_fh).expect("replacement close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+        assert_delivery(&mut svc, name, Some(&new_bytes));
+        assert_single_entry(&mut svc, name, new_ino);
+
+        svc.release(reader).expect("last close");
+        assert!(
+            !svc.inode_mgr.inodes.contains_key(&ino),
+            "the last close recycles the replaced inode"
+        );
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), None);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+        assert_delivery(&mut svc, name, Some(&new_bytes));
+        assert_single_entry(&mut svc, name, new_ino);
+    }
+
+    /// M-1 「零长度写入」/ C-2.2: a zero-length write past EOF returns 0 without
+    /// zero-filling the buffer, so the owner still delivers its own bytes.
+    #[test]
+    fn zero_length_write_past_eof_keeps_the_buffer() {
+        let mut svc = service_with_db();
+        let name = "empty-write.torrent";
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        let bytes = minimal_torrent_named("alpha");
+        svc.write_owned(ino, 0, &bytes).expect("write");
+
+        assert_eq!(
+            svc.write(ino, fh, (bytes.len() + 7) as i64, b"")
+                .expect("a zero-length write past EOF returns 0"),
+            0
+        );
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), Some(fh));
+        assert_eq!(
+            svc.buffered_torrent_bytes(ino).map(<[u8]>::to_vec),
+            Some(bytes.clone()),
+            "a zero-length write must not extend the buffer"
+        );
+
+        svc.release(fh).expect("owner close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+        assert_delivery(&mut svc, name, Some(&bytes));
+
+        // A non-zero write past EOF keeps its zero-fill semantics.
+        let (other_ino, other_fh) = create_torrent_file(&mut svc, "past-eof.torrent");
+        let other = minimal_torrent_named("bravo");
+        svc.write_owned(other_ino, 0, &other).expect("write");
+        assert_eq!(
+            svc.write(other_ino, other_fh, (other.len() + 2) as i64, b"x")
+                .expect("a non-zero write past EOF still zero-fills"),
+            1
+        );
+        assert_eq!(
+            svc.buffered_torrent_bytes(other_ino).map(<[u8]>::len),
+            Some(other.len() + 3)
+        );
+    }
+
+    /// C-2.4.4: a rejection takes the name out of the namespace at once, but
+    /// an open reference keeps the buffer inode — and its bytes — until the
+    /// last close destroys it.
+    #[test]
+    fn rejection_keeps_the_inode_until_the_last_reference() {
+        let mut svc = service_with_db();
+        let name = "held.torrent";
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        let bad = b"not a torrent";
+        svc.write_owned(ino, 0, bad).expect("write bad");
+        let reader = svc.open_file(ino, OpenMode::Plain).expect("read handle").fh;
+
+        svc.release(fh).expect("rejection");
+        assert!(svc.lookup(METADATA_INO, name).expect("lookup").is_none());
+        assert!(
+            svc.inode_mgr.inodes.contains_key(&ino),
+            "the open reference keeps the buffer inode"
+        );
+        match svc.read(ino, 0, bad.len() as u32).expect("reader read") {
+            ReadOutcome::Ready(read) => assert_eq!(read, bad),
+            _ => panic!("a metadata read must be ready"),
+        }
+        assert_delivery(&mut svc, name, None);
+
+        svc.release(reader).expect("last reference closes");
+        assert!(
+            !svc.inode_mgr.inodes.contains_key(&ino),
+            "the last close destroys the rejected inode"
+        );
+    }
+
+    /// C-2.4.4 / M-1: a rejected name rebuilt by a truncating retry stays out
+    /// of the namespace. When a same-name create takes the name first, the
+    /// rebuilt inode's close drops its content instead of publishing a second
+    /// entry under that name.
+    #[test]
+    fn hidden_rebuild_yields_the_name_to_a_later_create() {
+        let mut svc = service_with_db();
+        let name = "rebuilt.torrent";
+
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
+        svc.release(fh).expect("rejection");
+        assert!(!svc.inode_mgr.inodes.contains_key(&ino));
+
+        // The kernel's stale dentry still names the rejected inode: a
+        // truncating open rebuilds it, hidden and owned by the retry handle.
+        let retry = svc.open_file(ino, OpenMode::Truncate).expect("rebuild").fh;
+        assert!(svc.lookup(METADATA_INO, name).expect("lookup").is_none());
+
+        let created = svc.create(METADATA_INO, name).expect("same-name create");
+        assert_ne!(created.attr.ino, ino, "create installs its own inode");
+        let kept = minimal_torrent_named("alpha");
+        svc.write(created.attr.ino, created.fh, 0, &kept)
+            .expect("create write");
+        svc.release(created.fh).expect("create close");
+        wait_for_processing_empty(&svc);
+        assert_delivery(&mut svc, name, Some(&kept));
+
+        // The rebuilt inode closes last with valid content, but the name now
+        // belongs to the create: one name resolves to one inode.
+        let retried = minimal_torrent_named("bravo");
+        svc.write(ino, retry, 0, &retried).expect("retry write");
+        svc.flush_owned(ino, retry).expect("retry content");
+        svc.release(retry).expect("retry close");
+        wait_for_processing_empty(&svc);
+
+        assert_single_entry(&mut svc, name, created.attr.ino);
+        assert_delivery(&mut svc, name, Some(&kept));
+        assert!(!svc.inode_mgr.inodes.contains_key(&ino));
+    }
+
+    /// C-2.4.4: the kernel strips `O_CREAT` from `FUSE_OPEN`, so a truncating
+    /// open of a rejected name cannot be told apart from a create-style retry.
+    /// What must hold either way is that the open alone revives nothing: the
+    /// rebuilt inode stays out of the namespace, a close with no content is
+    /// rejected, and only a close with valid content brings the name back.
+    #[test]
+    fn truncating_open_alone_does_not_revive_a_rejected_torrent() {
+        let mut svc = service_with_db();
+        let name = "truncate.torrent";
+
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
+        svc.release(fh).expect("rejection");
+
+        // A truncating open that writes nothing: the close rejects it again
+        // and the name never appears.
+        let empty_fh = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("the truncating open reaches the content check")
+            .fh;
+        assert!(
+            svc.lookup(METADATA_INO, name).expect("lookup").is_none(),
+            "the truncating open must not publish the rejected name"
+        );
+        // The kernel answers the retry's `OPEN` with a `GETATTR` on the same
+        // inode, so the inode it just opened must still report attributes.
+        assert_eq!(
+            svc.getattr(ino).expect("attr").size,
+            0,
+            "the reopened inode reports the empty content the close will judge"
+        );
+        assert!(
+            matches!(svc.flush(ino).unwrap_err(), FsError::InvalidArgument),
+            "a truncating close with no content is rejected"
+        );
+        assert_eq!(
+            svc.release(empty_fh).unwrap_err(),
+            FsError::NotFound,
+            "the zero-byte rejection reports the name as gone"
+        );
+        assert!(
+            svc.lookup(METADATA_INO, name).expect("lookup").is_none(),
+            "the rejected empty close must leave the name absent"
+        );
+        assert!(
+            svc.lookup(DATA_INO, name).expect("lookup").is_none(),
+            "the rejected empty close must not project"
+        );
+        // With no handle left the inode is gone, so a stale dentry resolves to
+        // nothing at all rather than to a hidden file.
+        assert_eq!(
+            svc.getattr(ino).unwrap_err(),
+            FsError::NotFound,
+            "a rejected inode must not outlive its last handle"
+        );
+
+        // The same open with valid content is accepted and becomes visible.
+        let retry_fh = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("retry open")
+            .fh;
+        let bytes = minimal_torrent_named("truncate");
+        svc.write_owned(ino, 0, &bytes).expect("valid write");
+        svc.flush(ino).expect("valid content");
+        svc.release(retry_fh).expect("valid release");
+        wait_for_processing_empty(&svc);
+        let row = svc
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_torrent_by_filename_and_source_path(name, "")
+            .expect("db query")
+            .expect("the valid retry must persist");
+        assert_eq!(row.torrent_data.as_deref(), Some(bytes.as_slice()));
+        assert!(
+            svc.lookup(METADATA_INO, name).expect("lookup").is_some(),
+            "the accepted retry publishes the name again"
+        );
+        assert_eq!(
+            svc.getattr(ino).expect("attr").size,
+            bytes.len() as u64,
+            "the published inode answers attributes again"
+        );
+    }
+
+    /// AC-06 「关闭期间的路径截断」: a valid `FLUSH` followed by a path
+    /// truncate to zero makes the owner's `RELEASE` settle an empty buffer —
+    /// no registration, projection or source row — and frees the name for an
+    /// immediate same-name delivery.
+    #[test]
+    fn valid_flush_then_path_truncate_to_zero_settles_empty() {
+        let mut svc = service_with_db();
+        let name = "truncated-empty.torrent";
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, &minimal_torrent_named("alpha"))
+            .expect("write");
+        svc.flush_owned(ino, fh)
+            .expect("the first delivery's flush succeeds");
+
+        svc.setattr(ino, Some(0)).expect("path truncate to zero");
+        assert_eq!(
+            svc.inode_mgr.write_round_owner(ino),
+            Some(fh),
+            "a path truncate keeps the write round's owner"
+        );
+        assert_eq!(
+            svc.buffered_torrent_bytes(ino).map(<[u8]>::len),
+            Some(0),
+            "the path truncate must leave the buffer empty before RELEASE"
+        );
+        assert!(
+            !svc.buffered_torrents.contains_key(&ino),
+            "an empty buffer is parked nowhere"
+        );
+        assert_eq!(svc.metrics.deliveries_registered(), 0);
+        assert_delivery(&mut svc, name, None);
+        assert_eq!(
+            svc.lookup(METADATA_INO, name)
+                .expect("lookup")
+                .map(|entry| entry.ino),
+            Some(ino),
+            "the name still resolves to the original inode after the truncate"
+        );
+
+        // The empty close must invalidate the cached entry before a same-name
+        // rebuild; observe the invalidation landing, off the dispatch thread.
+        let recorder = RecordingInvalidator::new();
+        svc.notifier.set(Some(recorder.clone())).ok();
+        let _ = svc.release(fh);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let invalidations = loop {
+            let calls = recorder.calls();
+            if calls
+                .iter()
+                .any(|(parent, entry)| *parent == METADATA_INO && entry == name)
+                || std::time::Instant::now() > deadline
+            {
+                break calls;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            invalidations
+                .iter()
+                .any(|(parent, entry)| *parent == METADATA_INO && entry == name),
+            "the empty close must invalidate the metadata entry before the rebuild: {invalidations:?}"
+        );
+        assert_ne!(
+            recorder.thread_of(METADATA_INO, name),
+            Some(std::thread::current().id()),
+            "the metadata invalidation must run off the dispatch thread"
+        );
+
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 0);
+        assert!(svc.lookup(METADATA_INO, name).expect("lookup").is_none());
+        assert!(
+            !svc.inode_mgr.inodes.contains_key(&ino),
+            "the empty close recycles the buffer inode"
+        );
+        assert!(!svc.buffered_torrents.contains_key(&ino));
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), None);
+        assert_delivery(&mut svc, name, None);
+
+        // The invalidation has landed by now, so the immediate same-name
+        // create reaches a clean name and delivers the first time.
+        let (again_ino, again_fh) = create_torrent_file(&mut svc, name);
+        let again = minimal_torrent_named("again");
+        svc.write_owned(again_ino, 0, &again).expect("retry write");
+        svc.release(again_fh).expect("retry close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+        assert_delivery(&mut svc, name, Some(&again));
+        assert_single_entry(&mut svc, name, again_ino);
+    }
+
+    /// AC-06 「关闭期间的路径截断」: extending a valid seed by one zero byte
+    /// after its `FLUSH` keeps the name and registers exactly one delivery of
+    /// the extended raw bytes. The file table the projection serves matches
+    /// the fixture both before the row lands (temporary projection) and after,
+    /// and `metadata/` reads the extended bytes back.
+    #[test]
+    fn valid_flush_then_trailing_zero_byte_delivers_the_extended_payload() {
+        let dir = tempfile::TempDir::new().expect("db dir");
+        let (mut svc, db_write) = service_with_split_db(&dir);
+        let name = "extended-zero.torrent";
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        let bytes = minimal_torrent_named("alpha");
+        svc.write_owned(ino, 0, &bytes).expect("write");
+        svc.flush_owned(ino, fh).expect("first delivery flush");
+
+        let mut extended = bytes.clone();
+        extended.push(0);
+        svc.setattr(ino, Some(extended.len() as u64))
+            .expect("path truncate extends by one zero byte");
+        assert_eq!(
+            svc.buffered_torrent_bytes(ino).map(<[u8]>::to_vec),
+            Some(extended.clone())
+        );
+        assert_eq!(svc.inode_mgr.write_round_owner(ino), Some(fh));
+        assert_eq!(svc.metrics.deliveries_registered(), 0);
+        assert_delivery(&mut svc, name, None);
+        assert_eq!(
+            svc.lookup(METADATA_INO, name)
+                .expect("lookup")
+                .map(|entry| entry.ino),
+            Some(ino),
+            "the name still resolves to the original inode after the truncate"
+        );
+
+        // Hold the writer's connection so the delivery stays parked between
+        // its registration and its landing; the projection still answers.
+        let expected_table = fixture_file_table(&extended);
+        let parked_root = InodeManager::make_pending_torrent_ino("", name);
+        let writer_guard = db_write.lock().expect("lock the writer connection");
+        svc.release(fh).expect("owner close");
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+        assert_eq!(
+            svc.inode_mgr.write_round_owner(ino),
+            None,
+            "the close must clear the round's ownership"
+        );
+        assert_eq!(
+            svc.lookup(DATA_INO, name)
+                .expect("lookup")
+                .map(|entry| entry.ino),
+            Some(parked_root),
+            "an unlanded delivery must project through its pending root"
+        );
+        assert_eq!(
+            projection_file_table(&mut svc, name),
+            expected_table,
+            "before landing, the temporary projection must serve the fixture's file table"
+        );
+        drop(writer_guard);
+        wait_for_processing_empty(&svc);
+
+        let landed_root = svc
+            .lookup(DATA_INO, name)
+            .expect("lookup")
+            .expect("the landed delivery must project")
+            .ino;
+        assert_ne!(
+            landed_root, parked_root,
+            "the landed row must supersede the pending root"
+        );
+        assert_eq!(
+            projection_file_table(&mut svc, name),
+            expected_table,
+            "after landing, the projection must keep the fixture's file table"
+        );
+        assert_single_entry(&mut svc, name, ino);
+        assert_delivery(&mut svc, name, Some(&extended));
+        match svc
+            .read(ino, 0, extended.len() as u32)
+            .expect("metadata read")
+        {
+            ReadOutcome::Ready(read) => assert_eq!(
+                read, extended,
+                "metadata/ must read back the fixture with the appended zero byte"
+            ),
+            _ => panic!("a metadata read must be ready"),
+        }
+    }
+
+    /// TC-ingest-06 「同 inode 即时重试」: the rejection's `EINVAL`, the retry
+    /// opened on the same inode, and the registration count at each stage.
+    /// One group writes the full payload before the late old close, one
+    /// completes a half-written prefix after it, and an unfinished prefix is
+    /// the rejected contrast.
+    #[test]
+    fn same_inode_retry_registers_only_from_the_retry_close() {
+        let mut svc = service_with_db();
+
+        // Full payload group.
+        let name = "same-inode.torrent";
+        let (ino, old_fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("bad write");
+        assert!(
+            matches!(
+                svc.flush_owned(ino, old_fh).unwrap_err(),
+                FsError::CorruptTorrent(_)
+            ),
+            "the rejected close must report EINVAL"
+        );
+        assert_eq!(svc.metrics.deliveries_registered(), 0);
+
+        let retry = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("same-inode retry open")
+            .fh;
+        let bytes = minimal_torrent_named("retried");
+        svc.write(ino, retry, 0, &bytes)
+            .expect("retry writes the full payload");
+        svc.flush_owned(ino, retry).expect("valid retry");
+        assert_eq!(
+            svc.metrics.deliveries_registered(),
+            0,
+            "the retry must not deliver before its close"
+        );
+
+        svc.release(old_fh).expect("late old close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 0);
+        assert_eq!(
+            svc.lookup(METADATA_INO, name)
+                .expect("lookup")
+                .map(|entry| entry.ino),
+            Some(ino),
+            "the name still resolves to the retrying inode"
+        );
+        assert_delivery(&mut svc, name, None);
+
+        svc.release(retry).expect("retry close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 1);
+        assert_delivery(&mut svc, name, Some(&bytes));
+        assert_single_entry(&mut svc, name, ino);
+        assert_eq!(
+            projection_file_table(&mut svc, name),
+            fixture_file_table(&bytes),
+            "the full payload group's projection must match the fixture's file table"
+        );
+
+        // Prefix-then-completed group: the prefix is judged only once the
+        // retry completes it and closes.
+        let prefix_name = "completed-prefix.torrent";
+        let (prefix_ino, prefix_old) = create_torrent_file(&mut svc, prefix_name);
+        svc.write_owned(prefix_ino, 0, b"not a torrent")
+            .expect("bad write");
+        assert!(matches!(
+            svc.flush_owned(prefix_ino, prefix_old).unwrap_err(),
+            FsError::CorruptTorrent(_)
+        ));
+        let prefix_retry = svc
+            .open_file(prefix_ino, OpenMode::Truncate)
+            .expect("prefix retry open")
+            .fh;
+        let retry_bytes = minimal_torrent_named("prefix");
+        let split = retry_bytes.len() / 2;
+        svc.write(prefix_ino, prefix_retry, 0, &retry_bytes[..split])
+            .expect("prefix write");
+        assert!(
+            matches!(
+                svc.flush_owned(prefix_ino, prefix_retry).unwrap_err(),
+                FsError::CorruptTorrent(_)
+            ),
+            "the unfinished prefix must report EINVAL"
+        );
+
+        svc.release(prefix_old).expect("late old close");
+        assert_eq!(
+            svc.metrics.deliveries_registered(),
+            1,
+            "the late old close must not register a delivery"
+        );
+        assert_eq!(
+            svc.lookup(METADATA_INO, prefix_name)
+                .expect("lookup")
+                .map(|entry| entry.ino),
+            Some(prefix_ino),
+            "the name still resolves to the retrying inode after the late old close"
+        );
+        assert_eq!(
+            svc.buffered_torrent_bytes(prefix_ino).map(<[u8]>::to_vec),
+            Some(retry_bytes[..split].to_vec()),
+            "the retry keeps its prefix bytes after the late old close"
+        );
+
+        svc.write(
+            prefix_ino,
+            prefix_retry,
+            split as i64,
+            &retry_bytes[split..],
+        )
+        .expect("complete the prefix");
+        svc.flush_owned(prefix_ino, prefix_retry)
+            .expect("completed retry");
+        assert_eq!(
+            svc.metrics.deliveries_registered(),
+            1,
+            "nothing registers before the completing close"
+        );
+        assert_delivery(&mut svc, prefix_name, None);
+        svc.release(prefix_retry).expect("completed retry close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 2);
+        assert_delivery(&mut svc, prefix_name, Some(&retry_bytes));
+        assert_single_entry(&mut svc, prefix_name, prefix_ino);
+        assert_eq!(
+            projection_file_table(&mut svc, prefix_name),
+            fixture_file_table(&retry_bytes),
+            "the completed prefix group's projection must match the fixture's file table"
+        );
+
+        // Unfinished prefix contrast: the close is rejected, nothing is
+        // published, and the name is free for an immediate delivery.
+        let contrast_name = "unfinished-prefix.torrent";
+        let (contrast_ino, contrast_old) = create_torrent_file(&mut svc, contrast_name);
+        svc.write_owned(contrast_ino, 0, b"not a torrent")
+            .expect("bad write");
+        assert!(matches!(
+            svc.flush_owned(contrast_ino, contrast_old).unwrap_err(),
+            FsError::CorruptTorrent(_)
+        ));
+        let contrast_retry = svc
+            .open_file(contrast_ino, OpenMode::Truncate)
+            .expect("contrast retry open")
+            .fh;
+        svc.write(contrast_ino, contrast_retry, 0, &retry_bytes[..split])
+            .expect("contrast prefix write");
+        assert!(matches!(
+            svc.flush_owned(contrast_ino, contrast_retry).unwrap_err(),
+            FsError::CorruptTorrent(_)
+        ));
+        svc.release(contrast_old).expect("late old close");
+        svc.release(contrast_retry)
+            .expect("unfinished prefix close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(
+            svc.metrics.deliveries_registered(),
+            2,
+            "the unfinished prefix registers no delivery"
+        );
+        assert!(svc
+            .lookup(METADATA_INO, contrast_name)
+            .expect("lookup")
+            .is_none());
+        assert_delivery(&mut svc, contrast_name, None);
+
+        let (reused_ino, reused_fh) = create_torrent_file(&mut svc, contrast_name);
+        svc.write_owned(reused_ino, 0, &retry_bytes)
+            .expect("reused write");
+        svc.release(reused_fh).expect("reused close");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.metrics.deliveries_registered(), 3);
+        assert_delivery(&mut svc, contrast_name, Some(&retry_bytes));
+        assert_eq!(
+            projection_file_table(&mut svc, contrast_name),
+            fixture_file_table(&retry_bytes),
+            "the immediate retry's projection must match the fixture's file table"
+        );
+    }
+
+    /// A delivered seed can be held by several read-only handles. Closing one
+    /// of them carries the copy the delivering close parked, not a rewrite, so
+    /// it must keep the name, the inode and the projection instead of hiding
+    /// the seed the way a rejected write is hidden.
+    #[test]
+    fn closing_one_read_handle_keeps_a_delivered_seed_visible() {
+        let mut svc = service_with_db();
+        let name = "two-readers.torrent";
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        let bytes = minimal_torrent_named("two-readers");
+        svc.write_owned(ino, 0, &bytes).expect("write");
+        svc.release(fh).expect("deliver");
+        wait_for_processing_empty(&svc);
+        assert_delivery(&mut svc, name, Some(&bytes));
+
+        let first = svc.open(ino).expect("first read handle").fh;
+        let second = svc.open(ino).expect("second read handle").fh;
+        svc.release(first).expect("close one read handle");
+        wait_for_processing_empty(&svc);
+
+        assert_single_entry(&mut svc, name, ino);
+        assert_delivery(&mut svc, name, Some(&bytes));
+        assert!(
+            !svc.open_rejected.contains(&ino),
+            "a read-only close must not hide a delivered seed"
+        );
+        match svc
+            .read(ino, 0, bytes.len() as u32)
+            .expect("read through the surviving handle")
+        {
+            ReadOutcome::Ready(read) => assert_eq!(read, bytes),
+            _ => panic!("a metadata read must be ready"),
+        }
+
+        svc.release(second).expect("close the last read handle");
+        assert_delivery(&mut svc, name, Some(&bytes));
+    }
+
+    /// C-2.2.1: atomic truncation removed the kernel's follow-up `SETATTR`, so
+    /// a truncating open must keep the verdicts `setattr` used to give: the
+    /// `data/` projection is read-only and the immutable namespaces refuse,
+    /// instead of handing out a write-mode handle.
+    #[test]
+    fn truncating_open_keeps_the_namespace_verdicts() {
+        let mut svc = service_with_db();
+        let cases = [
+            (DATA_INO, FsError::ReadOnlyFileSystem),
+            (
+                InodeManager::make_torrent_root_ino(1),
+                FsError::ReadOnlyFileSystem,
+            ),
+            (STATS_INO, FsError::NotPermitted),
+            (
+                InodeManager::make_stats_ino(DATA_INO),
+                FsError::NotPermitted,
+            ),
+            (ROOT_INO, FsError::NotPermitted),
+            (METADATA_INO, FsError::NotPermitted),
+        ];
+        for (ino, expected) in cases {
+            for mode in [OpenMode::Truncate] {
+                assert_eq!(
+                    svc.open_file(ino, mode).unwrap_err(),
+                    expected,
+                    "inode {ino} opened as {mode:?} must keep {expected:?}"
+                );
+            }
+        }
+    }
+
+    /// A truncating open of a live metadata `.torrent` still empties it: with
+    /// atomic truncation the kernel no longer sends the follow-up `SETATTR`,
+    /// so the open itself has to truncate.
+    #[test]
+    fn truncating_open_empties_a_live_metadata_torrent() {
+        let mut svc = service_with_db();
+        let name = "live.torrent";
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        let bytes = minimal_torrent_named("live");
+        svc.write_owned(ino, 0, &bytes).expect("write");
+        svc.flush(ino).expect("valid content");
+        svc.release(fh).expect("release");
+        wait_for_processing_empty(&svc);
+        assert_eq!(svc.getattr(ino).expect("attr").size, bytes.len() as u64);
+
+        let _trunc_fh = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("truncating open of a live torrent")
+            .fh;
+        assert_eq!(
+            svc.getattr(ino).expect("attr").size,
+            0,
+            "the open truncates"
+        );
+    }
+
+    /// C-2.4.4: more rejections than any fixed cap must not evict a record
+    /// whose kernel dentry is still valid. The first rejected inode stays
+    /// recognizable, so its immediate truncating retry is still judged by
+    /// content (instead of failing `ENOENT`).
+    #[test]
+    fn rejected_metadata_survives_a_burst_of_rejections() {
+        let mut svc = service_with_db();
+        let first_name = "first.torrent";
+
+        let (first_ino, first_fh) = create_torrent_file(&mut svc, first_name);
+        svc.write_owned(first_ino, 0, b"not a torrent")
+            .expect("write bad");
+        svc.release(first_fh).expect("first rejection");
+
+        for i in 0..200 {
+            let name = format!("burst{i}.torrent");
+            let (ino, fh) = create_torrent_file(&mut svc, &name);
+            svc.write_owned(ino, 0, b"not a torrent")
+                .expect("write bad");
+            svc.release(fh).expect("burst rejection");
+        }
+
+        let fh = svc
+            .open_file(first_ino, OpenMode::Truncate)
+            .expect("the first rejected inode must still be rebuildable")
+            .fh;
+        let bytes = minimal_torrent_named("burst");
+        svc.write_owned(first_ino, 0, &bytes)
+            .expect("valid retry write");
+        svc.flush(first_ino).expect("valid retry content");
+        svc.release(fh).expect("valid retry release");
+        wait_for_processing_empty(&svc);
+        assert!(
+            svc.lookup(DATA_INO, first_name).expect("lookup").is_some(),
+            "the first rejected name must still accept a valid retry"
+        );
+    }
+
+    /// C-2.4.4: only a create-style rewrite (`O_TRUNC`, negotiated atomically)
+    /// may rebuild a rejected name. A plain writable open carries no such
+    /// flag and must keep failing `ENOENT` on the deleted inode.
+    #[test]
+    fn plain_open_does_not_rebuild_a_rejected_name() {
+        let mut svc = service_with_db();
+        let name = "plain.torrent";
+
+        let (ino, fh) = create_torrent_file(&mut svc, name);
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
+        svc.release(fh).expect("rejection");
+        assert!(!svc.inode_mgr.inodes.contains_key(&ino));
+
+        assert_eq!(
+            svc.open_file(ino, OpenMode::Plain).unwrap_err(),
+            FsError::NotFound,
+            "a plain writable open must not rebuild the rejected name"
+        );
+        assert!(
+            !svc.inode_mgr.inodes.contains_key(&ino),
+            "the failed plain open must not leave an inode behind"
+        );
+
+        // The create-style retry rebuilds it and is judged by content.
+        let retry_fh = svc
+            .open_file(ino, OpenMode::Truncate)
+            .expect("truncating retry open")
+            .fh;
+        let bytes = minimal_torrent_named("plain");
+        svc.write_owned(ino, 0, &bytes).expect("valid retry write");
+        svc.flush(ino).expect("valid retry content");
+        svc.release(retry_fh).expect("valid retry release");
+        wait_for_processing_empty(&svc);
+        assert!(svc.lookup(DATA_INO, name).expect("lookup").is_some());
     }
 
     /// overwriting an existing `metadata/` `.torrent` (already in the
@@ -7005,7 +8908,7 @@ mod tests {
 
         // First add a valid torrent and let the detached add_torrent land.
         let (ino, fh) = create_torrent_file(&mut svc, "seed.torrent");
-        svc.write(ino, 0, &minimal_torrent_bytes())
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
             .expect("write valid");
         svc.release(fh).expect("release valid");
         wait_for_processing_empty(&svc);
@@ -7028,7 +8931,8 @@ mod tests {
         // Overwrite with invalid bencode: O_TRUNC then bad write, then close.
         let fh2 = svc.open(ino).expect("reopen").fh;
         svc.setattr(ino, Some(0)).expect("truncate");
-        svc.write(ino, 0, b"not a torrent").expect("write bad");
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
         svc.release(fh2).expect("release invalid overwrite");
 
         // The metadata inode is removed...
@@ -7052,14 +8956,19 @@ mod tests {
         let mut svc = service_with_db();
 
         let (ino, fh) = create_torrent_file(&mut svc, "seed.torrent");
-        svc.write(ino, 0, &minimal_torrent_bytes())
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
             .expect("write valid");
         svc.release(fh).expect("release valid");
         wait_for_processing_empty(&svc);
 
-        // O_TRUNC to empty, then close.
+        // An overwrite through a fresh handle writes and flushes, then a path
+        // truncate empties the round's buffer (C-2.4.2): its owner's `RELEASE`
+        // performs the rejection cleanup.
         let fh2 = svc.open(ino).expect("reopen").fh;
-        svc.setattr(ino, Some(0)).expect("truncate");
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
+            .expect("overwrite write");
+        svc.flush_owned(ino, fh2).expect("overwrite flush");
+        svc.setattr(ino, Some(0)).expect("path truncate");
         let err = svc.release(fh2).expect_err("empty release should ENOENT");
         assert_eq!(err, FsError::NotFound);
 
@@ -7089,7 +8998,8 @@ mod tests {
             .insert(key.clone(), ());
 
         let (ino, fh) = create_torrent_file(&mut svc, "seed.torrent");
-        svc.write(ino, 0, b"not a torrent").expect("write bad");
+        svc.write_owned(ino, 0, b"not a torrent")
+            .expect("write bad");
 
         // Simulate the detached `add_torrent` thread: after a short delay it
         // lands the DB row, then clears the pending key (signalling release to
@@ -7136,7 +9046,7 @@ mod tests {
         let mut svc = service_with_db();
         let (ino, fh) = create_torrent_file(&mut svc, "valid.torrent");
         let data = minimal_torrent_bytes();
-        svc.write(ino, 0, &data).expect("write ok");
+        svc.write_owned(ino, 0, &data).expect("write ok");
 
         // release should return instantly — the DB insert is deferred to a
         // background thread.
@@ -7383,11 +9293,13 @@ mod tests {
             content_versions,
             read_cancel_sink: Arc::new(OnceLock::new()),
             buffered_torrents: HashMap::new(),
+            open_rejected: HashSet::new(),
+            rejected_metadata: Vec::new(),
             pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
         };
 
         let (ino, fh) = create_torrent_file(&mut svc, "full.torrent");
-        svc.write(ino, 0, &minimal_torrent_bytes())
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
             .expect("write ok");
 
         // release returns Ok (persistence is async); the failure is recorded
@@ -7430,7 +9342,7 @@ mod tests {
         let mut svc = service_with_db();
         let (ino1, fh1) = create_torrent_file(&mut svc, "a.torrent");
         let data = minimal_torrent_bytes();
-        svc.write(ino1, 0, &data).expect("write ok");
+        svc.write_owned(ino1, 0, &data).expect("write ok");
         svc.release(fh1).expect("release ok");
 
         // At this point the background thread for a.torrent may or may not
@@ -7439,7 +9351,7 @@ mod tests {
         // thread's cleanup).  The second release for a *different* file
         // must succeed immediately — even though both share source_path "".
         let (ino2, fh2) = create_torrent_file(&mut svc, "b.torrent");
-        svc.write(ino2, 0, &data).expect("write ok");
+        svc.write_owned(ino2, 0, &data).expect("write ok");
 
         let start = std::time::Instant::now();
         svc.release(fh2).expect("release ok");
@@ -7496,7 +9408,7 @@ mod tests {
     fn flush_invalid_torrent_returns_corrupt_torrent() {
         let mut svc = service_with_db();
         let (ino, _fh) = create_torrent_file(&mut svc, "bad.torrent");
-        svc.write(ino, 0, b"not a torrent").expect("write ok");
+        svc.write_owned(ino, 0, b"not a torrent").expect("write ok");
 
         let err = svc.flush(ino).unwrap_err();
         match err {
@@ -7526,7 +9438,7 @@ mod tests {
         let ino = created.attr.ino;
         let fh = created.fh;
         let data = minimal_torrent_bytes();
-        svc.write(ino, 0, &data).expect("write valid torrent");
+        svc.write_owned(ino, 0, &data).expect("write valid torrent");
         svc.release(fh).expect("close handle");
         assert!(svc.inode_mgr.inodes.contains_key(&ino));
         assert_eq!(svc.inode_mgr.open_handle_count(ino), 0);
@@ -7553,7 +9465,7 @@ mod tests {
         let fh2 = match svc.open(ino).expect("open") {
             OpenOutcome { fh, .. } => fh,
         };
-        svc.write(ino, 0, b"hello").expect("write");
+        svc.write(ino, fh1, 0, b"hello").expect("write");
 
         // unlink while both handles are open.
         svc.unlink(METADATA_INO, "open.torrent").expect("unlink");
@@ -7567,7 +9479,7 @@ mod tests {
         assert_eq!(svc.inode_mgr.open_handle_count(ino), 2);
 
         // read/write via fh1's ino still succeed.
-        svc.write(ino, 5, b"!").expect("write after unlink");
+        svc.write(ino, fh2, 5, b"!").expect("write after unlink");
         let outcome = svc.read(ino, 0, 6).expect("read after unlink");
         let buf = match outcome {
             ReadOutcome::Ready(b) => b,
@@ -7657,7 +9569,8 @@ mod tests {
     fn unlinked_torrent_not_repersisted_on_release() {
         let mut svc = service_with_db();
         let (ino, fh) = create_torrent_file(&mut svc, "repersist.torrent");
-        svc.write(ino, 0, &minimal_torrent_bytes()).expect("write");
+        svc.write_owned(ino, 0, &minimal_torrent_bytes())
+            .expect("write");
         svc.unlink(METADATA_INO, "repersist.torrent")
             .expect("unlink");
         assert!(svc.inode_mgr.is_unlinked_file(ino));
@@ -8069,6 +9982,8 @@ mod tests {
             content_versions,
             read_cancel_sink: Arc::new(OnceLock::new()),
             buffered_torrents: HashMap::new(),
+            open_rejected: HashSet::new(),
+            rejected_metadata: Vec::new(),
             pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
         };
 
@@ -8134,7 +10049,13 @@ mod tests {
     /// can assert which `data/` entry a daemon-side removal drops.
     #[derive(Default)]
     struct RecordingInvalidator {
-        calls: Mutex<Vec<(u64, String)>>,
+        calls: Mutex<Vec<RecordedInvalidation>>,
+    }
+
+    struct RecordedInvalidation {
+        parent: u64,
+        name: String,
+        thread: std::thread::ThreadId,
     }
 
     impl RecordingInvalidator {
@@ -8143,16 +10064,32 @@ mod tests {
         }
 
         fn calls(&self) -> Vec<(u64, String)> {
-            self.calls.lock().unwrap().clone()
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|call| (call.parent, call.name.clone()))
+                .collect()
+        }
+
+        /// Thread that issued the invalidation for `(parent, name)`.
+        fn thread_of(&self, parent: u64, name: &str) -> Option<std::thread::ThreadId> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|call| call.parent == parent && call.name == name)
+                .map(|call| call.thread)
         }
     }
 
     impl EntryInvalidator for RecordingInvalidator {
         fn inval_entry(&self, parent: u64, name: &OsStr) -> std::io::Result<()> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((parent, name.to_string_lossy().into_owned()));
+            self.calls.lock().unwrap().push(RecordedInvalidation {
+                parent,
+                name: name.to_string_lossy().into_owned(),
+                thread: std::thread::current().id(),
+            });
             Ok(())
         }
     }
@@ -8240,7 +10177,7 @@ mod tests {
 
         let (ino, fh) = create_torrent_file(&mut svc, "race.torrent");
         let bytes = minimal_torrent_named("second");
-        svc.write(ino, 0, &bytes).expect("write");
+        svc.write_owned(ino, 0, &bytes).expect("write");
 
         // The in-flight add settles shortly after the second close starts
         // waiting on the pending key.
@@ -8277,7 +10214,7 @@ mod tests {
         let mut svc = service_with_db();
 
         let (ino, fh) = create_torrent_file(&mut svc, "swap.torrent");
-        svc.write(ino, 0, &minimal_torrent_named("first"))
+        svc.write_owned(ino, 0, &minimal_torrent_named("first"))
             .expect("prime write");
         svc.release(fh).expect("prime release");
         wait_for_processing_empty(&svc);
@@ -8302,7 +10239,8 @@ mod tests {
         let replacement = minimal_torrent_named("second");
         let fh = svc.open(ino).expect("reopen").fh;
         svc.setattr(ino, Some(0)).expect("truncate");
-        svc.write(ino, 0, &replacement).expect("overwrite write");
+        svc.write_owned(ino, 0, &replacement)
+            .expect("overwrite write");
         svc.release(fh).expect("overwrite release");
         wait_for_processing_empty(&svc);
 
@@ -8364,7 +10302,7 @@ mod tests {
         let mut svc = service_with_db();
 
         let (ino, fh) = create_torrent_file(&mut svc, "swap.torrent");
-        svc.write(ino, 0, &minimal_torrent_named("old.bin"))
+        svc.write_owned(ino, 0, &minimal_torrent_named("old.bin"))
             .expect("prime write");
         svc.release(fh).expect("prime release");
         wait_for_processing_empty(&svc);
@@ -8381,7 +10319,7 @@ mod tests {
 
         let fh = svc.open(ino).expect("reopen").fh;
         svc.setattr(ino, Some(0)).expect("truncate");
-        svc.write(ino, 0, &minimal_torrent_named("new.bin"))
+        svc.write_owned(ino, 0, &minimal_torrent_named("new.bin"))
             .expect("overwrite write");
         svc.release(fh).expect("overwrite release");
         wait_for_processing_empty(&svc);
@@ -8426,7 +10364,7 @@ mod tests {
 
         let bytes = minimal_torrent_named("seed.txt");
         let (ino, _fh) = create_torrent_file(&mut svc, "race.torrent");
-        svc.write(ino, 0, &bytes).expect("write");
+        svc.write_owned(ino, 0, &bytes).expect("write");
         let key = ("".to_string(), "race.torrent".to_string());
         svc.processing_torrents
             .lock()
@@ -8556,7 +10494,7 @@ mod tests {
         let mut svc = service_with_db();
         let (ino, _fh) = create_torrent_file(&mut svc, "race.torrent");
         let bytes = minimal_torrent_named("seed.txt");
-        svc.write(ino, 0, &bytes).expect("write");
+        svc.write_owned(ino, 0, &bytes).expect("write");
 
         let key = ("".to_string(), "race.torrent".to_string());
         svc.processing_torrents
@@ -8623,7 +10561,7 @@ mod tests {
     fn dispatch_drain_never_notifies_the_kernel() {
         let mut svc = service_with_db();
         let (ino, fh) = create_torrent_file(&mut svc, "deferred.torrent");
-        svc.write(ino, 0, &minimal_torrent_named("first"))
+        svc.write_owned(ino, 0, &minimal_torrent_named("first"))
             .expect("write");
         svc.release(fh).expect("release");
         wait_for_processing_empty(&svc);
@@ -8671,7 +10609,7 @@ mod tests {
         let mut svc = service_with_db();
         let bytes = minimal_torrent_bytes();
         let (ino, fh) = create_torrent_file(&mut svc, "sized.torrent");
-        svc.write(ino, 0, &bytes).expect("write");
+        svc.write_owned(ino, 0, &bytes).expect("write");
         svc.flush(ino).expect("flush");
         svc.release(fh).expect("release");
         wait_for_processing_empty(&svc);
@@ -8714,7 +10652,7 @@ mod tests {
         let mut svc = service_with_db();
         let bytes = minimal_torrent_named("declared-name");
         let (ino, fh) = create_torrent_file(&mut svc, "paused.torrent");
-        svc.write(ino, 0, &bytes).expect("write");
+        svc.write_owned(ino, 0, &bytes).expect("write");
         svc.flush(ino).expect("flush");
 
         // Freeze the exact state `release` leaves before its persist thread
@@ -8774,7 +10712,7 @@ mod tests {
         let mut svc = service_with_db();
         let first_bytes = minimal_torrent_named("alpha");
         let (ino, fh) = create_torrent_file(&mut svc, "retry.torrent");
-        svc.write(ino, 0, &first_bytes).expect("write");
+        svc.write_owned(ino, 0, &first_bytes).expect("write");
         svc.flush(ino).expect("flush");
         svc.release(fh).expect("first release");
         wait_for_processing_empty(&svc);
@@ -8802,7 +10740,8 @@ mod tests {
         let second_bytes = minimal_torrent_named("bravo");
         let fh = svc.open(entry.ino).expect("open for overwrite").fh;
         svc.setattr(entry.ino, Some(0)).expect("truncate");
-        svc.write(entry.ino, 0, &second_bytes).expect("overwrite");
+        svc.write_owned(entry.ino, 0, &second_bytes)
+            .expect("overwrite");
         svc.flush(entry.ino).expect("flush");
 
         // Simulate the previous add still being in flight for this key.
@@ -8833,6 +10772,11 @@ mod tests {
             .unwrap()
             .remove(&(String::new(), "retry.torrent".to_string()));
         let fh = svc.open(entry.ino).expect("reopen after timeout").fh;
+        // M-1: only an owning handle may deliver, so the retry writes the
+        // recovered bytes again and closes.
+        svc.write(entry.ino, fh, 0, &second_bytes)
+            .expect("rewrite the recovered bytes");
+        svc.flush_owned(entry.ino, fh).expect("retry flush");
         svc.release(fh).expect("retry release");
         wait_for_processing_empty(&svc);
         assert_eq!(
@@ -8850,7 +10794,7 @@ mod tests {
         let mut svc = service_with_db();
         let source_bytes = minimal_torrent_named("source");
         let (source_ino, source_fh) = create_torrent_file(&mut svc, "source.torrent");
-        svc.write(source_ino, 0, &source_bytes)
+        svc.write_owned(source_ino, 0, &source_bytes)
             .expect("source write");
         svc.flush(source_ino).expect("source flush");
         svc.release(source_fh).expect("source release");
@@ -8861,7 +10805,7 @@ mod tests {
         for index in 0..5 {
             let name = format!("target-{index}.torrent");
             let (target_ino, target_fh) = create_torrent_file(&mut svc, &name);
-            svc.write(target_ino, 0, &minimal_torrent_named(&format!("t{index}")))
+            svc.write_owned(target_ino, 0, &minimal_torrent_named(&format!("t{index}")))
                 .expect("target write");
             svc.flush(target_ino).expect("target flush");
             svc.release(target_fh).expect("target release");

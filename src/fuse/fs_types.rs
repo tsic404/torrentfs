@@ -74,6 +74,20 @@ impl From<u64> for OpenOutcome {
     }
 }
 
+/// How the caller opened a file, as far as the FUSE adapter can tell.
+///
+/// A `FUSE_OPEN` that resolves the kernel's cached dentry carries `O_TRUNC`
+/// (the daemon negotiates `FUSE_ATOMIC_O_TRUNC`), but the kernel strips
+/// `O_CREAT` before the request reaches the filesystem, so `O_TRUNC` is the
+/// only truncation signal available. A dentry miss becomes `CREATE` instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    /// No truncation requested.
+    Plain,
+    /// `O_TRUNC`: a truncating open, which alone may rebuild a rejected name.
+    Truncate,
+}
+
 /// Outcome of a synchronous attempt to serve a read.
 pub enum ReadOutcome {
     /// Serve this byte slice synchronously — memory cache, disk pieces,

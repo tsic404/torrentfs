@@ -231,7 +231,7 @@ pub fn ingest_into(
 ) -> TorrentInfo {
     let info = TorrentInfo::from_bytes(torrent_bytes.to_vec()).expect("parse fixture torrent");
     let created = svc.create(parent, filename).expect("create metadata entry");
-    svc.write(created.attr.ino, 0, torrent_bytes)
+    svc.write(created.attr.ino, created.fh, 0, torrent_bytes)
         .expect("write torrent bytes");
     svc.flush(created.attr.ino).expect("flush valid torrent");
     svc.release(created.fh).expect("release valid torrent");
@@ -373,7 +373,7 @@ pub fn ingest_torrent(
         .create(parent, filename)
         .unwrap_or_else(|e| panic!("create {filename}: {e:?}"));
     let written = service
-        .write(created.attr.ino, 0, torrent_bytes)
+        .write(created.attr.ino, created.fh, 0, torrent_bytes)
         .unwrap_or_else(|e| panic!("write {filename}: {e:?}"));
     assert_eq!(
         written as usize,
@@ -553,7 +553,7 @@ pub struct ProjectedEntry {
 /// `readdir` / `getattr` for observation, `rename` / `unlink` / `rmdir` for
 /// mutation.  Only the kernel dentry cache sits above this boundary; its
 /// invalidation is adapter-side, so the mount-form scripts
-/// (`tc_ingest_03.sh`, `tc_ingest_06.sh`) cover it instead.
+/// (`tc_ingest_03.sh`, `torrent_rejection_retry.sh`) cover it instead.
 pub struct IngestHarness {
     rig: Rig,
     db_dir: Option<tempfile::TempDir>,
@@ -642,7 +642,7 @@ impl IngestHarness {
         bytes: &[u8],
     ) -> Result<(), FsError> {
         let created = self.rig.svc.create(parent, filename)?;
-        let close = match self.rig.svc.write(created.attr.ino, 0, bytes) {
+        let close = match self.rig.svc.write(created.attr.ino, created.fh, 0, bytes) {
             Ok(_) => self.rig.svc.flush(created.attr.ino),
             Err(e) => Err(e),
         };
