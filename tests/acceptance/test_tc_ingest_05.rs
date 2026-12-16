@@ -218,14 +218,14 @@ fn tc_ingest_05_overwrite_inside_persistence_window_keeps_latest_content() {
             .create(METADATA_INO, "race.torrent")
             .expect("create the first file");
         let ino = created.attr.ino;
-        svc.write(ino, 0, &first).expect("write the first bytes");
+        svc.write(ino, created.fh, 0, &first).expect("write the first bytes");
         svc.flush(ino).expect("flush the first bytes");
         svc.release(created.fh).expect("release the first close");
 
         // The overwriting `cp` runs before the first add necessarily settled.
         let fh = svc.open(ino).expect("reopen for the overwrite").fh;
         svc.setattr(ino, Some(0)).expect("truncate");
-        svc.write(ino, 0, &second).expect("write the second bytes");
+        svc.write(ino, fh, 0, &second).expect("write the second bytes");
         svc.flush(ino).expect("flush the second bytes");
         svc.release(fh).expect("release the second close");
     }

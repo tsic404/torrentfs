@@ -3019,6 +3019,7 @@ mod tests {
     fn write_observability__formats_counters_and_average_lock_wait() {
         let mut output = String::new();
         let metrics = MetricsSnapshot {
+            deliveries_registered: 0,
             l1_hits: 1_234,
             l1_misses: 1,
             l1_entries: 7,

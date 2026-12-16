@@ -89,6 +89,9 @@ const _: () = assert!(
 
 pub static NEXT_INO: AtomicU64 = AtomicU64::new(5);
 pub static NEXT_FH: AtomicU64 = AtomicU64::new(1);
+/// Write-round counter: every ownership acquisition gets its own number, so a
+/// replaced round stays distinguishable from the one that took over (M-1).
+pub static NEXT_ROUND: AtomicU64 = AtomicU64::new(1);
 
 // ── Inode data types ──
 
@@ -158,10 +161,23 @@ pub enum DataInode {
 
 // ── InodeManager ──
 
+/// Which handle owns one inode's unsettled write (M-1).
+///
+/// The inode itself is the map key. `round` is bumped by every acquisition, so
+/// a handle a later open replaced can be told apart from the current owner for
+/// as long as it stays open; `owner` is that owner's file handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteRound {
+    pub round: u64,
+    pub owner: u64,
+}
+
 pub struct InodeManager {
     pub inodes: HashMap<u64, InodeData>,
     pub data_inodes: HashMap<u64, DataInode>,
     pub open_files: HashMap<u64, u64>,
+    /// At most one active write round per inode (M-1).
+    pub write_rounds: HashMap<u64, WriteRound>,
     pub creation_time: Duration,
 }
 
@@ -203,8 +219,44 @@ impl InodeManager {
             inodes,
             data_inodes: HashMap::new(),
             open_files: HashMap::new(),
+            write_rounds: HashMap::new(),
             creation_time,
         }
+    }
+
+    // ── Write ownership (M-1) ──
+
+    /// Start a new write round on `ino` whose owner is `fh`.
+    ///
+    /// Creation and a successful truncating reopen call this even when no bytes
+    /// follow: that handle's close still judges the (possibly empty) buffer.
+    /// Any earlier round loses its settlement right here.
+    pub fn begin_write_round(&mut self, ino: u64, fh: u64) -> WriteRound {
+        let round = WriteRound {
+            round: NEXT_ROUND.fetch_add(1, Ordering::SeqCst),
+            owner: fh,
+        };
+        self.write_rounds.insert(ino, round);
+        round
+    }
+
+    /// The handle that owns `ino`'s active write round, if any.
+    pub fn write_round_owner(&self, ino: u64) -> Option<u64> {
+        self.write_rounds.get(&ino).map(|round| round.owner)
+    }
+
+    /// Whether `fh` owns `ino`'s active write round — the only handle allowed
+    /// to validate its buffer, register its delivery or clean its rejection.
+    pub fn owns_write_round(&self, ino: u64, fh: u64) -> bool {
+        self.write_rounds
+            .get(&ino)
+            .is_some_and(|round| round.owner == fh)
+    }
+
+    /// End `ino`'s active round: its delivery was registered or its rejection
+    /// cleaned up, so no handle can settle it again.
+    pub fn end_write_round(&mut self, ino: u64) {
+        self.write_rounds.remove(&ino);
     }
 
     // ── Inode ID generators ──
@@ -572,6 +624,10 @@ impl InodeManager {
             "unlink_file called on non-file or unknown inode: {}",
             ino
         );
+        // M-1: removing the name ends the inode's unsettled round — its bytes
+        // stay for existing references (C-2.5.2), but no close may deliver or
+        // clean up for it any more.
+        self.write_rounds.remove(&ino);
         let unlinked_already = self.is_unlinked_file(ino);
         if unlinked_already {
             // Already retired; nothing to do.

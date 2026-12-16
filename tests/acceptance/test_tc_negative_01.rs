@@ -167,11 +167,11 @@ fn tc_negative_01_every_data_mutation_returns_erofs() {
     );
 
     // Writes: a projected data file and the torrent's internal directory.
-    assert_erofs("write projected file", service.write(alpha_file.ino, 0, b"x"));
-    assert_erofs("write projected dir", service.write(alpha_root.ino, 0, b"x"));
+    assert_erofs("write projected file", service.write(alpha_file.ino, 0, 0, b"x"));
+    assert_erofs("write projected dir", service.write(alpha_root.ino, 0, 0, b"x"));
     assert_erofs(
         "write torrent-internal file",
-        service.write(deep_file.ino, 0, b"x"),
+        service.write(deep_file.ino, 0, 0, b"x"),
     );
 
     // Attribute changes and truncation.
@@ -332,7 +332,7 @@ fn tc_negative_01_rejected_mutations_leave_the_projection_unchanged() {
     // rejected, so none of them may reach persistence or the inode tables.
     let _ = service.create(DATA_INO, "ghost.torrent");
     let _ = service.mkdir(DATA_INO, "ghostdir");
-    let _ = service.write(alpha_file.ino, 0, b"tampered");
+    let _ = service.write(alpha_file.ino, 0, 0, b"tampered");
     let _ = service.setattr(alpha_file.ino, Some(0));
     let _ = service.setattr(alpha_file.ino, None);
     let _ = service.unlink(alpha_root.ino, "negative-01-alpha.txt");

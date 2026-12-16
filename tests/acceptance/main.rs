@@ -238,10 +238,11 @@ pub const LANDED: &[&str] = &[
 ];
 
 /// Ids that also carry a FUSE/container-level shell script in this directory
-/// (TC-ingest-01 → `tc_ingest_01.sh`); TC-ingest-03/06 keep their rust module
-/// and add a mount-form carrier.  The script declares its TC id in its header
+/// (TC-ingest-01 → `tc_ingest_01.sh`); TC-ingest-03 keeps its rust module and
+/// adds a mount-form carrier.  The script declares its TC id in its header
 /// comment; `script_form_tcs_have_their_script` checks the file exists and
-/// carries the id.
+/// carries the id.  TC-ingest-06's mount-form carrier is named for its
+/// behavior and listed in [`NAMED_CARRIER_SCRIPTS`] instead.
 pub const SCRIPT_FORM: &[&str] = &[
     "TC-cache-02",
     "TC-container-01",
@@ -254,7 +255,6 @@ pub const SCRIPT_FORM: &[&str] = &[
     "TC-container-08",
     "TC-ingest-01",
     "TC-ingest-03",
-    "TC-ingest-06",
     "TC-read-04",
     "TC-recovery-01",
     "TC-recovery-03",
@@ -263,6 +263,12 @@ pub const SCRIPT_FORM: &[&str] = &[
     "TC-stats-01",
     "TC-stats-02",
 ];
+
+/// Script-form TCs whose script is named for what it checks instead of the
+/// design id (`TC-ingest-06` → `torrent_rejection_retry.sh`).  The header
+/// comment still carries the id, so the TC → carrier mapping stays greppable.
+pub const NAMED_CARRIER_SCRIPTS: &[(&str, &str)] =
+    &[("TC-ingest-06", "torrent_rejection_retry.sh")];
 
 /// Map a script-form TC id to its script filename: `TC-read-04` →
 /// `tc_read_04.sh`.
@@ -277,7 +283,7 @@ pub fn module_name(tc_id: &str) -> String {
 
 #[cfg(test)]
 mod registry_tests {
-    use super::{module_name, script_name, LANDED, SCRIPT_FORM, TC_IDS};
+    use super::{module_name, script_name, LANDED, NAMED_CARRIER_SCRIPTS, SCRIPT_FORM, TC_IDS};
 
     /// The registry must carry exactly the ids this suite knows about, in the
     /// frozen order-independent sense (set equality; order here is just the
@@ -361,20 +367,29 @@ mod registry_tests {
         );
     }
 
-    /// Every script-form TC must have its `tc_<id>.sh` file, and the file
-    /// must carry the id in its header so the mapping stays greppable.
+    /// Every script-form TC must have a carrier script that declares the id in
+    /// its header, so the mapping stays greppable; the carrier is named after
+    /// the id unless [`NAMED_CARRIER_SCRIPTS`] names it for its behavior.
     #[test]
     fn script_form_tcs_have_their_script() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("acceptance");
-        for tc_id in SCRIPT_FORM {
-            let path = dir.join(script_name(tc_id));
+        let carriers = SCRIPT_FORM
+            .iter()
+            .map(|tc_id| (*tc_id, script_name(tc_id)))
+            .chain(
+                NAMED_CARRIER_SCRIPTS
+                    .iter()
+                    .map(|(tc_id, file)| (*tc_id, (*file).to_string())),
+            );
+        for (tc_id, file) in carriers {
+            let path = dir.join(&file);
             assert!(
                 path.exists(),
                 "{} has no executable script at tests/acceptance/{}",
                 tc_id,
-                script_name(tc_id)
+                file
             );
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|_| panic!("cannot read {}", path.display()));
