@@ -31,7 +31,7 @@ CI 入口与「选中 / 跳过 / 实跑」：
 | `entrypoint-test` | 64 个 `tc_*.sh`、`lib_*` | `bash -n` / `perl -c` 语法选择 | — | 只语法检查，不执行 |
 | `ci/tests/entrypoint_test.sh` | 容器参数/配置优先级 shell 断言 | `apply_config_override` 等 | — | 实跑（本提交 Entrypoint Shell Tests 通过） |
 | `docker-build-amd64`（仅 amd64 job） | `tc_container_01..08`、`tc_recovery_03.sh` | 容器用例循环 | 环境无能力时脚本自退 2（记 SKIP） | 能力具备时实跑；`docker-build-arm64` 只构建镜像，不跑该循环 |
-| `acceptance-fuse-e2e` | 15 个 shell + `tc_negative_03`、`tc_recovery_0*` Rust | 显式清单 | 无 `/dev/fuse` 时脚本退 2 / Rust 自跳过 | 有设备时实跑 |
+| `acceptance-fuse-e2e` | 16 个 shell + `tc_negative_03`、`tc_recovery_0*` Rust | 显式清单 | 无 `/dev/fuse` 时脚本退 2 / Rust 自跳过 | 有设备时实跑 |
 | `test`（`cargo test --workspace`） | 58 个 Rust 载体 | `acceptance` target 被构建并选中 | 依赖 `/dev/fuse` 的模块在无设备环境自跳过 | 不依赖设备的模块实跑 |
 
 其他调用面：
@@ -98,7 +98,7 @@ CI 入口与「选中 / 跳过 / 实跑」：
 | TC-seeding-02 | AC-51 | C-7 | —（无隔离单测：`test_pt_isolation_public_torrent_merges_trackers` 与 `test_pt_isolation_private_torrent_skips_merge` 都创建真实 `Session`，已 `#[ignore]`；tracker 列表变化只是支持证据，不代表 AC-51 的对端计数/缓存收敛） | `tc_seeding_02.sh`（acceptance-fuse-e2e，运行列判据：对端计数与缓存收敛）；真实会话回归由 `Run real-session regressions (no coverage)` 具名执行 |
 | TC-seeding-03 | AC-52 | C-6.4 | `st::test_health_alert_zero_peers_zero_seeds`、`st::test_health_alert_waiting_for_peers_with_parked_read`、`st::test_health_alert_download_complete_suppresses` | `tc_seeding_03.sh`（保留） |
 | TC-seeding-04 | AC-53 | C-7.6 / C-5.5 | `ps::is_piece_complete_requires_registration_not_file_existence` | `test_tc_seeding_04.rs`（Rust 载体，被 `cargo test --workspace` 选中，保留） |
-| TC-cache-01 | AC-30 | C-5.1 | `cache::fresh_cache__counts_a_new_piece_and_reports_it_present`、`cache::cache_over_budget__evicts_the_least_recently_used_piece` | `tc_cache_01.sh`（保留） |
+| TC-cache-01 | AC-30 | C-5.1 | `cache::fresh_cache__counts_a_new_piece_and_reports_it_present`、`cache::cache_over_budget__evicts_the_least_recently_used_piece` | `cache_reread_no_refetch.sh`（acceptance-fuse-e2e） |
 | TC-cache-02 | AC-31 | C-5.3 | `cache::cache_metadata__survives_restart_and_reports_the_piece`、`cache::test_restart_and_recheck_keep_piece_hit_counts` | `tc_cache_02.sh`（acceptance-fuse-e2e） |
 | TC-cache-03 | AC-32 | C-5.1 | `cache::cache_over_budget__evicts_the_least_recently_used_piece`、`cache::test_eviction_after_restart_uses_disk_state`、`cache::test_rebuilt_piece_record_starts_at_zero` | `tc_cache_03.sh`（acceptance-fuse-e2e） |
 | TC-cache-04 | AC-33 | C-5.4 | `cache::test_remove_infohash_pieces_purges_dir_and_metadata`、`cache::test_drop_infohash_state_if_absent_drops_when_dir_absent` | `tc_cache_04.sh`（保留） |

@@ -249,6 +249,7 @@ peer_start() {
     PEER_PORT_FILE="$W/peer.$$.$RANDOM.port"
     local args=(--info-hash "$hash" --piece-length "$plen"
         --port-file "$PEER_PORT_FILE" --state-file "$PEER_STATE")
+    [ -n "${PEER_CONTROL:-}" ] && args+=(--control-file "$PEER_CONTROL")
     if [ -n "${TRACKER_URL:-}" ]; then
         args+=(--announce "$TRACKER_URL")
     fi
@@ -284,6 +285,61 @@ peer_stop() {
 # peer_served — PIECE replies the fixture peer sent so far.
 peer_served() {
     sed -n 's/^served=//p' "$PEER_STATE" 2>/dev/null | head -n1
+}
+
+# peer_requests — REQUEST messages the fixture peer received so far.  A request
+# is the client asking the swarm for a block; it is the outbound demand, unlike
+# a PIECE reply (an answer can be a late duplicate of an earlier request).
+peer_requests() {
+    sed -n 's/^requests=//p' "$PEER_STATE" 2>/dev/null | head -n1
+}
+
+# peer_unique — distinct (index, begin) blocks the fixture peer answered so far;
+# repeated answers to the same block do not count.
+peer_unique() {
+    sed -n 's/^unique=//p' "$PEER_STATE" 2>/dev/null | head -n1
+}
+
+# peer_field KEY — one key=value field from the fixture peer state file.
+peer_field() {
+    sed -n "s/^$1=//p" "$PEER_STATE" 2>/dev/null | head -n1
+}
+
+# peer_control CMD TOKEN — hand the peer a tagged control command atomically.
+peer_control() {
+    local tmp="$PEER_CONTROL.tmp.$$"
+    printf '%s %s\n' "$1" "$2" > "$tmp" || fail "cannot write fixture control command"
+    mv "$tmp" "$PEER_CONTROL" || fail "cannot publish fixture control command"
+}
+
+# peer_sync TOKEN [LIMIT] — wait until the peer drains every already-delivered
+# request and writes a state snapshot tagged `sync=TOKEN`.  A stale snapshot
+# cannot carry the caller's fresh token, and a failed write stops the fixture,
+# so timeout or a dead peer means the observation is invalid.
+peer_sync() {
+    local token="$1" limit="${2:-100}" i
+    peer_control sync "$token"
+    for ((i = 0; i < limit; i++)); do
+        [ "$(peer_field sync)" = "$token" ] && return 0
+        kill -0 "$PEER_PID" 2>/dev/null || return 1
+        sleep 0.05
+    done
+    return 1
+}
+
+# peer_reset TOKEN [LIMIT] — close every client connection the peer has
+# accepted, clear its counters and wait until the peer publishes the new epoch.
+# After this barrier a counted request can only come from a connection opened
+# after it, which makes that request attributable to the read that sent it.
+peer_reset() {
+    local token="$1" limit="${2:-100}" i
+    peer_control reset "$token"
+    for ((i = 0; i < limit; i++)); do
+        [ "$(peer_field epoch)" = "$token" ] && return 0
+        kill -0 "$PEER_PID" 2>/dev/null || return 1
+        sleep 0.05
+    done
+    return 1
 }
 
 # wait_peer_known <info_hash> <count> — the tracker holds at least `count`
