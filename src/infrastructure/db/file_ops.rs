@@ -3,6 +3,12 @@ use rusqlite::{params, OptionalExtension};
 use super::database::Database;
 use super::types::{DbError, FileEntry, TorrentDirectory, TorrentFile};
 
+// Shared with the index-plan tests so they check the exact SQL production
+// executes, not a copy that can drift into a full table scan unnoticed.
+pub(super) const TORRENT_FILE_BY_NAME_SQL: &str = "SELECT id, torrent_id, directory_id, name, path, size, first_piece, last_piece, piece_start, piece_end
+             FROM torrent_files WHERE torrent_id = ? AND directory_id IS ? AND name = ?";
+pub(super) const TORRENT_DIRECTORY_BY_NAME_SQL: &str = "SELECT id, torrent_id, parent_id, name FROM torrent_directories WHERE torrent_id = ? AND parent_id IS ? AND name = ?";
+
 impl Database {
     /// Insert a torrent's file tree.  `source_id` is a source-location id;
     /// files/directories are stored under its shared content id so identical
@@ -173,8 +179,7 @@ impl Database {
         let file = self
             .conn
             .query_row(
-                "SELECT id, torrent_id, directory_id, name, path, size, first_piece, last_piece, piece_start, piece_end
-                 FROM torrent_files WHERE torrent_id = ? AND directory_id IS ? AND name = ?",
+                TORRENT_FILE_BY_NAME_SQL,
                 params![content_id, parent_dir_id, name],
                 |row| {
                     Ok(TorrentFile {
@@ -236,9 +241,10 @@ impl Database {
             return Ok(None);
         };
 
-        let result = self.conn
+        let result = self
+            .conn
             .query_row(
-                "SELECT id, torrent_id, parent_id, name FROM torrent_directories WHERE torrent_id = ? AND parent_id IS ? AND name = ?",
+                TORRENT_DIRECTORY_BY_NAME_SQL,
                 params![content_id, parent_id, name],
                 |row| {
                     Ok(TorrentDirectory {

@@ -1839,9 +1839,51 @@ mod tests {
 
     #[test]
     fn test_torrent_stats_english_status() {
-        // Without a real DB, this should just not panic with "Torrent not found"
-        let stats = generate_torrent_stats(1, "abc", &None, &None, || None);
+        use crate::db::InsertTorrentResult;
+
+        let info_hash = "0123456789abcdef0123456789abcdef01234567";
+        let mut db = Database::open_in_memory().unwrap();
+        let InsertTorrentResult::Inserted(source_id) = db
+            .insert_torrent("data", "ubuntu", "ubuntu.torrent", 4096, info_hash, 1)
+            .unwrap()
+        else {
+            panic!("expected a fresh insert");
+        };
+        let db = Some(Arc::new(Mutex::new(db)));
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let cache = Arc::new(Mutex::new(
+            CacheManager::new(temp_dir.path(), 8 * 1024 * 1024).unwrap(),
+        ));
+
+        let stats = generate_torrent_stats(source_id, info_hash, &db, &None, {
+            let cache = cache.clone();
+            move || Some(cache.clone())
+        });
         let text = String::from_utf8_lossy(&stats);
+
+        assert!(
+            text.starts_with("===== torrent: ubuntu =====\n"),
+            "leaf stats must open with the torrent title, got:\n{text}"
+        );
+        for section in ["-- Status --", "-- Rates --", "-- Peers --"] {
+            assert!(
+                text.contains(&format!("\n{section}\n")),
+                "leaf stats must include the {section} section, got:\n{text}"
+            );
+        }
+        assert!(
+            text.lines().any(|line| line.starts_with("Cache: ")),
+            "leaf stats must include the Cache line, got:\n{text}"
+        );
+        assert!(
+            text.contains(&format!("info_hash: {info_hash}\n")),
+            "leaf stats must include its info_hash, got:\n{text}"
+        );
+        assert!(
+            text.contains("  Status: Pending  Progress:"),
+            "leaf stats must render the English status, got:\n{text}"
+        );
         assert!(!text.contains("等待"));
         assert!(!text.contains("下载"));
         assert!(!text.contains("做种"));
@@ -1858,15 +1900,67 @@ mod tests {
 
     #[test]
     fn test_torrent_stats_has_title_line() {
-        // Without a real DB, this should just not panic with "Torrent not found"
-        // but we can still verify the format when it IS found by checking code structure.
-        // Test with torrent not found case: verify the function doesn't crash.
-        let stats = generate_torrent_stats(999, "deadbeef", &None, &None, || None);
-        let text = String::from_utf8_lossy(&stats);
+        use crate::db::InsertTorrentResult;
+
+        let mut db = Database::open_in_memory().unwrap();
+        let InsertTorrentResult::Inserted(first_id) = db
+            .insert_torrent(
+                "alpha",
+                "Alpha Torrent",
+                "alpha.torrent",
+                1024,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                2,
+            )
+            .unwrap()
+        else {
+            panic!("expected a fresh insert");
+        };
+        let InsertTorrentResult::Inserted(second_id) = db
+            .insert_torrent(
+                "beta",
+                "Beta Torrent",
+                "beta.torrent",
+                2048,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                3,
+            )
+            .unwrap()
+        else {
+            panic!("expected a fresh insert");
+        };
+        let db = Some(Arc::new(Mutex::new(db)));
+
+        let first = String::from_utf8(generate_torrent_stats(
+            first_id,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &db,
+            &None,
+            || None,
+        ))
+        .unwrap();
+        let second = String::from_utf8(generate_torrent_stats(
+            second_id,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &db,
+            &None,
+            || None,
+        ))
+        .unwrap();
+
         assert!(
-            text.contains("Torrent not found"),
-            "stats for missing torrent should include 'Torrent not found', got: {}",
-            text
+            first.starts_with("===== torrent: Alpha Torrent =====\n"),
+            "first torrent stats must carry its own title, got:\n{first}"
+        );
+        assert!(
+            second.starts_with("===== torrent: Beta Torrent =====\n"),
+            "second torrent stats must carry its own title, got:\n{second}"
+        );
+        assert!(first.contains("info_hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"));
+        assert!(second.contains("info_hash: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"));
+        assert_ne!(
+            first, second,
+            "stats for two different torrents must not be identical"
         );
     }
 

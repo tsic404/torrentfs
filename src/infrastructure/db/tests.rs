@@ -678,10 +678,7 @@ fn test_get_torrent_file_by_name_scopes_to_directory() {
 #[test]
 fn test_name_lookup_is_indexed_not_a_directory_scan() {
     let db = Database::open_in_memory().unwrap();
-    let plan = query_plan(
-        &db.conn,
-        "SELECT id FROM torrent_files WHERE torrent_id = ? AND directory_id IS ? AND name = ?",
-    );
+    let plan = query_plan(&db.conn, super::file_ops::TORRENT_FILE_BY_NAME_SQL);
 
     assert!(
         plan.iter()
@@ -703,10 +700,7 @@ fn test_name_lookup_is_indexed_not_a_directory_scan() {
 #[test]
 fn test_directory_name_lookup_is_indexed_not_a_directory_scan() {
     let db = Database::open_in_memory().unwrap();
-    let sql = "SELECT id FROM torrent_directories \
-               WHERE torrent_id = ? AND parent_id IS ? AND name = ?";
-
-    let plan = query_plan(&db.conn, sql);
+    let plan = query_plan(&db.conn, super::file_ops::TORRENT_DIRECTORY_BY_NAME_SQL);
     assert!(
         plan.iter()
             .any(|step| step.contains("idx_torrent_dirs_torrent_parent_name")),
