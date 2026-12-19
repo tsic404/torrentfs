@@ -9395,8 +9395,17 @@ mod tests {
         let mut svc = service_with_db();
         let (ino, _fh) = create_torrent_file(&mut svc, "empty.torrent");
 
-        let err = svc.flush(ino).unwrap_err();
-        assert_eq!(err, FsError::InvalidArgument);
+        let first = svc.flush(ino).unwrap_err();
+        let second = svc.flush(ino).unwrap_err();
+        assert_eq!(first, FsError::InvalidArgument);
+        assert_eq!(
+            second, first,
+            "repeated FLUSH on the same empty buffer must return the same result"
+        );
+        assert!(
+            svc.inode_mgr.inodes.contains_key(&ino),
+            "FLUSH must keep the buffer inode until RELEASE"
+        );
     }
 
     /// a non-empty but unparseable `.torrent` fails `flush` with a
@@ -9410,8 +9419,9 @@ mod tests {
         let (ino, _fh) = create_torrent_file(&mut svc, "bad.torrent");
         svc.write_owned(ino, 0, b"not a torrent").expect("write ok");
 
-        let err = svc.flush(ino).unwrap_err();
-        match err {
+        let first = svc.flush(ino).unwrap_err();
+        let second = svc.flush(ino).unwrap_err();
+        match &first {
             FsError::CorruptTorrent(reason) => {
                 assert!(
                     !reason.is_empty(),
@@ -9420,6 +9430,14 @@ mod tests {
             }
             other => panic!("expected CorruptTorrent, got {:?}", other),
         }
+        assert_eq!(
+            second, first,
+            "repeated FLUSH on the same invalid buffer must return the same rejection"
+        );
+        assert!(
+            svc.inode_mgr.inodes.contains_key(&ino),
+            "FLUSH must keep the buffer inode until RELEASE"
+        );
     }
 
     // ── unlink-while-open keeps the inode alive ───────────────
