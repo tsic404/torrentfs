@@ -20,7 +20,12 @@
 #             usable at a chosen point inside a read's wait), --serve-after SECS
 #             (complete the handshake at once, then hold every PIECE answer
 #             back until SECS after the peer started, so the read is parked
-#             past a window while a seeder already counts as connected).
+#             past a window while a seeder already counts as connected),
+#             --control-file F (a carrier writes `sync TOKEN` to record a state
+#             snapshot tagged with TOKEN after draining already-delivered input,
+#             or `reset TOKEN` to close every client connection, clear the
+#             counters and start a new epoch so later requests can only come
+#             from connections opened after the reset).
 #
 # Both run in one non-blocking select loop, so state stays in one process (the
 # tracker's peer table is read by the same process that answers announces).
@@ -28,7 +33,12 @@
 # State files are rewritten atomically and hold `key=value` lines:
 #
 #   tracker: announces=N / peer <info_hash> <ip>:<port> <left>
-#   peer:    port=N / served=N / requests=N
+#   peer:    port=N / epoch=TOKEN / sync=TOKEN / connections=N
+#            requests=N / served=N / unique=N
+#
+# A state write that fails exits the fixture: carriers distinguish a live
+# observation from a stale state file by waiting for a fresh `sync`/`epoch`
+# token, so a silently dropped write could otherwise read as "unchanged".
 #
 # Usage:
 #   perl lib_swarm.pl tracker --port-file F --state-file F [--port N] [--interval N]
@@ -36,7 +46,8 @@
 #                             [--content FILE ...] [--port-file F] [--announce URL]
 #                             [--leecher] [--stall] [--delay-handshake SECS]
 #                             [--serve-after SECS] [--start-delay SECS]
-#                             [--state-file F] [--peer-id 20-ASCII-BYTES]
+#                             [--state-file F] [--control-file F]
+#                             [--peer-id 20-ASCII-BYTES]
 use strict;
 use warnings;
 use IO::Select;
@@ -57,10 +68,10 @@ my $mode = shift @ARGV // die "usage: lib_swarm.pl tracker|peer ...\n";
 sub write_state {
     my ($path, $text) = @_;
     my $tmp = "$path.tmp";
-    open(my $fh, '>', $tmp) or return;
-    print $fh $text;
-    close $fh;
-    rename($tmp, $path);
+    open(my $fh, '>', $tmp) or die "lib_swarm.pl: $tmp: $!\n";
+    print {$fh} $text or die "lib_swarm.pl: $tmp: $!\n";
+    close($fh) or die "lib_swarm.pl: $tmp: $!\n";
+    rename($tmp, $path) or die "lib_swarm.pl: $path: $!\n";
 }
 
 sub url_decode {
@@ -193,7 +204,7 @@ if ($mode eq 'tracker') {
 
 if ($mode eq 'peer') {
     my ($hash_hex, $plen, $port_file, $announce, $leecher, $stall);
-    my ($delay_handshake, $start_delay, $state_file, $peer_id, $port);
+    my ($delay_handshake, $start_delay, $state_file, $control_file, $peer_id, $port);
     my $serve_after = 0;
     my @content;
     $plen = 16384;
@@ -213,6 +224,7 @@ if ($mode eq 'peer') {
         'serve-after=f'    => \$serve_after,
         'start-delay=f'    => \$start_delay,
         'state-file=s'     => \$state_file,
+        'control-file=s'   => \$control_file,
         'peer-id=s'        => \$peer_id,
     ) or die "bad options\n";
     die "peer: --info-hash and --content are required\n"
@@ -253,9 +265,13 @@ if ($mode eq 'peer') {
         }
     }
 
-    my ($served, $requests) = (0, 0);
+    my ($served, $requests, $unique, $connections) = (0, 0, 0, 0);
+    my ($epoch, $sync_token) = ('', '');
+    my %seen;
     my $flush_state = sub {
-        write_state($state_file, "port=$bound\nserved=$served\nrequests=$requests\n")
+        write_state($state_file,
+            "port=$bound\nepoch=$epoch\nsync=$sync_token\nconnections=$connections\n"
+                . "requests=$requests\nserved=$served\nunique=$unique\n")
             if $state_file;
     };
     $flush_state->();
@@ -296,7 +312,99 @@ if ($mode eq 'peer') {
         return pack('N', 1 + length($payload)) . chr($id) . $payload;
     };
 
+    # Handle one non-blocking read on an accepted client, including a full set
+    # of already-buffered messages.  Shared by the select loop and the control
+    # drain so a `sync` snapshot covers every request already delivered.
+    my $read_client = sub {
+        my ($fh) = @_;
+        my $key = fileno($fh);
+        my $c = $conns{$key} or return;
+        my $read = sysread($fh, my $chunk, 65536);
+        if (!defined $read || $read == 0) {
+            $select->remove($fh);
+            close $fh;
+            delete $conns{$key};
+            return;
+        }
+        $c->{in} .= $chunk;
+        # Strip the peer's 68-byte handshake once.
+        if (length($c->{in}) >= 68 && !$c->{saw_hs}) {
+            substr($c->{in}, 0, 68, '');
+            $c->{saw_hs} = 1;
+        }
+        while (length($c->{in}) >= 4) {
+            my $len = unpack('N', substr($c->{in}, 0, 4));
+            last if length($c->{in}) < 4 + $len;
+            my $msg = substr($c->{in}, 4, $len, '');
+            substr($c->{in}, 0, 4, '');
+            next if $len == 0;
+            my $id = ord(substr($msg, 0, 1));
+            if ($id == 6 && $len >= 13) {
+                $requests++;
+                next if $stall;
+                my ($index, $begin, $size) = unpack('N3', substr($msg, 1, 12));
+                my $start = $index * $plen + $begin;
+                my $end = $start + $size;
+                $end = $total if $end > $total;
+                next if $start >= $total || $end <= $start;
+                if ($serve_after > 0 && time() < $serve_at) {
+                    push @pending_pieces, [ $key, $index, $begin, $size ];
+                    $flush_state->();
+                    next;
+                }
+                my $payload = pack('N2', $index, $begin) . substr($blob, $start, $end - $start);
+                $c->{out} .= $frame->(7, $payload);
+                $served++;
+                $unique++ unless $seen{"$index:$begin"}++;
+                $flush_state->();
+            }
+        }
+    };
+
+    my $drain_clients = sub {
+        for (1 .. 100) {
+            my @ready = grep { $_ != $listen } $select->can_read(0);
+            last unless @ready;
+            $read_client->($_) for @ready;
+        }
+    };
+
+    my $control_seen = '';
+    my $apply_control = sub {
+        return unless $control_file;
+        open(my $cfh, '<', $control_file) or return;
+        my $line = <$cfh>;
+        close $cfh;
+        return unless defined $line;
+        chomp $line;
+        return if $line eq '' || $line eq $control_seen;
+        $control_seen = $line;
+        my ($cmd, $token) = split(/\s+/, $line, 2);
+        $token //= '';
+        if ($cmd eq 'sync') {
+            $drain_clients->();
+            $sync_token = $token;
+            $flush_state->();
+        } elsif ($cmd eq 'reset') {
+            $drain_clients->();
+            for my $key (keys %conns) {
+                $select->remove($conns{$key}{sock});
+                close $conns{$key}{sock};
+            }
+            %conns = ();
+            @pending_pieces = ();
+            ($served, $requests, $unique) = (0, 0, 0);
+            %seen = ();
+            $epoch = $token;
+            $sync_token = '';
+            $flush_state->();
+        } else {
+            die "peer: unknown control command '$line'\n";
+        }
+    };
+
     while (1) {
+        $apply_control->();
         if (@pending_pieces && time() >= $serve_at) {
             for my $p (splice @pending_pieces) {
                 my ($key, $index, $begin, $size) = @$p;
@@ -308,6 +416,7 @@ if ($mode eq 'peer') {
                 my $payload = pack('N2', $index, $begin) . substr($blob, $start, $end - $start);
                 $c->{out} .= $frame->(7, $payload);
                 $served++;
+                $unique++ unless $seen{"$index:$begin"}++;
             }
             $flush_state->();
         }
@@ -334,6 +443,7 @@ if ($mode eq 'peer') {
                 my $client = $listen->accept();
                 next unless $client;
                 $client->blocking(0);
+                $connections++;
                 $conns{ fileno($client) } = {
                     sock  => $client,
                     in    => '',
@@ -344,47 +454,7 @@ if ($mode eq 'peer') {
                 $select->add($client);
                 next;
             }
-            my $key = fileno($fh);
-            my $c = $conns{$key} or next;
-            my $read = sysread($fh, my $chunk, 65536);
-            if (!defined $read || $read == 0) {
-                $select->remove($fh);
-                close $fh;
-                delete $conns{$key};
-                next;
-            }
-            $c->{in} .= $chunk;
-            # Strip the peer's 68-byte handshake once.
-            if (length($c->{in}) >= 68 && !$c->{saw_hs}) {
-                substr($c->{in}, 0, 68, '');
-                $c->{saw_hs} = 1;
-            }
-            while (length($c->{in}) >= 4) {
-                my $len = unpack('N', substr($c->{in}, 0, 4));
-                last if length($c->{in}) < 4 + $len;
-                my $msg = substr($c->{in}, 4, $len, '');
-                substr($c->{in}, 0, 4, '');
-                next if $len == 0;
-                my $id = ord(substr($msg, 0, 1));
-                if ($id == 6 && $len >= 13) {
-                    $requests++;
-                    next if $stall;
-                    my ($index, $begin, $size) = unpack('N3', substr($msg, 1, 12));
-                    my $start = $index * $plen + $begin;
-                    my $end = $start + $size;
-                    $end = $total if $end > $total;
-                    next if $start >= $total || $end <= $start;
-                    if ($serve_after > 0 && time() < $serve_at) {
-                        push @pending_pieces, [ $key, $index, $begin, $size ];
-                        $flush_state->();
-                        next;
-                    }
-                    my $payload = pack('N2', $index, $begin) . substr($blob, $start, $end - $start);
-                    $c->{out} .= $frame->(7, $payload);
-                    $served++;
-                    $flush_state->();
-                }
-            }
+            $read_client->($fh);
         }
 
         my @writable = $select->can_write(0.05);
