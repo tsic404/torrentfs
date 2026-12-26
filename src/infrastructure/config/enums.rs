@@ -139,4 +139,22 @@ mod tests {
 
         assert!(EnumValidator::suggest_mode(None).is_none());
     }
+
+    #[test]
+    fn enum_range_error_displays_the_field_and_legal_values() {
+        let suggest = EnumValidator::suggest_mode(Some(2)).expect("out-of-range");
+        assert_eq!(
+            suggest.to_string(),
+            "enum value for `algorithms.suggest_mode` out of range: legal values are {0, 1}"
+        );
+
+        // A second field proves the message interpolates both the field name
+        // and its own allowed set rather than a hardcoded range.
+        let encryption = EnumValidator::allowed_encryption_level(Some(0)).expect("out-of-range");
+        assert_eq!(
+            encryption.to_string(),
+            "enum value for `encryption.allowed_encryption_level` out of range: \
+             legal values are {1, 2, 3}"
+        );
+    }
 }

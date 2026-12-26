@@ -125,11 +125,79 @@ mod tests {
     }
 
     #[test]
-    fn db_error_sqlite_maps_to_database() {
-        // A rusqlite error is awkward to construct portably, so assert the
-        // Migration branch instead, which exercises the same enum shape.
+    fn db_error_sqlite_maps_to_database_with_the_sqlite_message() {
+        let sqlite_error = rusqlite::Error::QueryReturnedNoRows;
+        let expected_message = sqlite_error.to_string();
+        let e: FsError = DbError::Sqlite(sqlite_error).into();
+        assert_eq!(e, FsError::Database(expected_message));
+    }
+
+    #[test]
+    fn db_error_migration_maps_to_migration_with_its_message() {
         let e: FsError = DbError::Migration("v5".to_string()).into();
-        assert!(matches!(e, FsError::Migration(_)));
+        assert_eq!(e, FsError::Migration("v5".to_string()));
+    }
+
+    #[test]
+    fn torrent_error_variants_map_to_contract_variants_without_losing_their_cause() {
+        let cases: [(&str, TorrentError, FsError); 9] = [
+            (
+                "InvalidFile",
+                TorrentError::InvalidFile("no such path".to_string()),
+                FsError::CorruptTorrent("no such path".to_string()),
+            ),
+            (
+                "ParseError",
+                TorrentError::ParseError("bad bencode".to_string()),
+                FsError::CorruptTorrent("bad bencode".to_string()),
+            ),
+            (
+                "ConfigError",
+                TorrentError::ConfigError("unknown key".to_string()),
+                FsError::Internal("unknown key".to_string()),
+            ),
+            (
+                "IoError",
+                TorrentError::IoError("disk full".to_string()),
+                FsError::Io("disk full".to_string()),
+            ),
+            (
+                "NullPointer",
+                TorrentError::NullPointer,
+                FsError::Internal("null pointer".to_string()),
+            ),
+            (
+                "NoPeers",
+                TorrentError::NoPeers("zero peers".to_string()),
+                FsError::NoPeers("zero peers".to_string()),
+            ),
+            (
+                "PieceNotReady",
+                TorrentError::PieceNotReady("piece 3".to_string()),
+                FsError::PieceNotReady("piece 3".to_string()),
+            ),
+            (
+                "Timeout",
+                TorrentError::Timeout("slow".to_string()),
+                FsError::DownloadTimeout("slow".to_string()),
+            ),
+            (
+                "Unknown",
+                TorrentError::Unknown {
+                    code: -7,
+                    message: "engine error".to_string(),
+                },
+                FsError::DownloadFailed("code -7: engine error".to_string()),
+            ),
+        ];
+
+        for (name, source, expected) in cases {
+            assert_eq!(
+                FsError::from(source),
+                expected,
+                "wrong FsError mapping for TorrentError::{name}"
+            );
+        }
     }
 
     #[test]

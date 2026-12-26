@@ -27,3 +27,42 @@ impl WriteJson for LocalDiscoveryConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use serde_json::Value;
+
+    #[test]
+    fn write_json_maps_each_toggle_to_its_libtorrent_key() {
+        let mut map = serde_json::Map::new();
+        LocalDiscoveryConfig {
+            lsd_enabled: Some(true),
+            upnp_enabled: Some(false),
+            natpmp_enabled: Some(true),
+        }
+        .write_json(&mut map);
+
+        // Explicit `false` must still reach libtorrent: dropping it would let
+        // the upstream default re-enable a discovery transport.
+        assert_eq!(
+            Value::Object(map),
+            json!({
+                "enable_lsd": true,
+                "enable_upnp": false,
+                "enable_natpmp": true,
+            })
+        );
+    }
+
+    #[test]
+    fn write_json_omits_unset_toggles() {
+        let mut map = serde_json::Map::new();
+        LocalDiscoveryConfig::default().write_json(&mut map);
+        assert!(
+            map.is_empty(),
+            "unset toggles must stay off the wire: {map:?}"
+        );
+    }
+}

@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Immutable snapshot of all counters, for `.stats` rendering.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetricsSnapshot {
     // ── Three-tier cache hit/miss ─────────────────────────────────────
     /// Delivery registrations: `.torrent` writes whose close started a persist
@@ -280,6 +280,16 @@ mod tests {
     }
 
     #[test]
+    fn default_and_new_metrics_snapshot_all_zero() {
+        // Compare against the derived all-zero snapshot: `Default for Metrics`
+        // delegates to `new`, so comparing the two constructors would still pass
+        // when both initialize a counter non-zero.
+        let zero = MetricsSnapshot::default();
+        assert_eq!(Metrics::default().snapshot(), zero);
+        assert_eq!(Metrics::new().snapshot(), zero);
+    }
+
+    #[test]
     fn hit_miss_counters_accumulate() {
         let m = Metrics::new();
         m.l1_hit();
@@ -330,6 +340,24 @@ mod tests {
         let s = m.snapshot();
         assert_eq!(s.download_queue_current, 0);
         assert_eq!(s.download_queue_peak, 2);
+    }
+
+    #[test]
+    fn worker_guard_tracks_workers_without_touching_the_download_queue() {
+        let m = Metrics::new();
+        {
+            let _outer = m.worker_guard();
+            {
+                let _inner = m.worker_guard();
+                assert_eq!(m.snapshot().workers_active, 2);
+            }
+            assert_eq!(m.snapshot().workers_active, 1);
+        }
+        let s = m.snapshot();
+        assert_eq!(s.workers_active, 0);
+        assert_eq!(s.workers_peak, 2);
+        assert_eq!(s.download_queue_current, 0);
+        assert_eq!(s.download_queue_peak, 0);
     }
 
     #[test]

@@ -157,4 +157,61 @@ mod tests {
         assert!(ProxyConfig::default().validate_with(false).is_ok());
         assert!(ProxyConfig::default().validate_with(true).is_ok());
     }
+
+    #[test]
+    fn validate_rejects_empty_type() {
+        let err = config("").validate_with(true).unwrap_err();
+        assert!(
+            err.contains("proxy_type") && err.contains("got \"\""),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn write_json_maps_user_keys_to_libtorrent_names() {
+        let mut map = serde_json::Map::new();
+        ProxyConfig {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(1080),
+            proxy_type: Some("socks5".to_string()),
+            proxy_hostnames: Some(false),
+            proxy_peer_connections: Some(false),
+            proxy_tracker_connections: Some(false),
+            anonymous_mode: Some(false),
+            force_proxy: Some(false),
+        }
+        .write_json(&mut map);
+
+        // `host`/`port` must never reach libtorrent under the TOML names, and
+        // explicit `false` toggles must stay present to override upstream.
+        assert_eq!(
+            serde_json::Value::Object(map),
+            serde_json::json!({
+                "proxy_hostname": "127.0.0.1",
+                "proxy_port": 1080,
+                "proxy_type": "socks5",
+                "proxy_hostnames": false,
+                "proxy_peer_connections": false,
+                "proxy_tracker_connections": false,
+                "anonymous_mode": false,
+                "force_proxy": false,
+            })
+        );
+    }
+
+    #[test]
+    fn write_json_omits_unset_and_empty_fields() {
+        let mut map = serde_json::Map::new();
+        ProxyConfig {
+            host: Some(String::new()),
+            proxy_type: Some(String::new()),
+            ..ProxyConfig::default()
+        }
+        .write_json(&mut map);
+        assert!(
+            map.is_empty(),
+            "empty strings and unset fields must stay off the wire: {map:?}"
+        );
+    }
 }
