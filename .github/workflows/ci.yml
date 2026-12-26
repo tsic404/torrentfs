@@ -341,7 +341,11 @@ jobs:
 
   docker-build-amd64:
     name: Docker Build (amd64)
-    if: github.event_name == 'pull_request'
+    # On push/main this job is the acceptance carrier for the published image:
+    # the container cases below must run on the merged commit instead of the
+    # whole job being skipped.  arm64 stays pull_request-only because it only
+    # builds the image and checks linkage.
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-24.04
     # The container cases poll a live daemon; this bounds a wedged run that
     # would otherwise hang until the workflow's default timeout.
@@ -416,26 +420,42 @@ jobs:
         # capability (no /dev/fuse, no CAP_SYS_ADMIN, no shared host
         # directory) exits 2, which the loop records as a SKIP warning and then
         # continues with the remaining cases; any other non-zero exit fails
-        # the job.  A run where every case skipped asserted nothing, so it
-        # fails.
+        # the job.  A run that executed fewer than all 9 cases asserted
+        # nothing about the skipped ones, so it warns with the skipped names
+        # and fails: a green job means all 9 cases actually ran and passed.
         run: |
           set -euo pipefail
+          cases=(
+            tc_container_01 tc_container_02 tc_container_03 tc_container_04
+            tc_container_05 tc_container_06 tc_container_07 tc_container_08
+            tc_recovery_03
+          )
           ran=0
-          for tc in tc_container_01 tc_container_02 tc_container_03 tc_container_04 tc_container_05 tc_container_06 tc_container_07 tc_container_08 tc_recovery_03; do
+          skipped=()
+          for tc in "${cases[@]}"; do
             rc=0
             ./tests/acceptance/$tc.sh torrentfs:ci /srv/torrentfs-acceptance || rc=$?
             if [ "$rc" -eq 2 ]; then
               echo "::warning title=TC-container SKIP::$tc skipped — host runner cannot provide the required container/FUSE capability"
+              skipped+=("$tc")
               continue
             fi
             [ "$rc" -eq 0 ] || exit "$rc"
             ran=$((ran + 1))
           done
+          echo "TC-container cases executed: $ran"
+          if [ "${#skipped[@]}" -gt 0 ]; then
+            echo "TC-container cases skipped (${#skipped[@]} of ${#cases[@]}): ${skipped[*]}"
+            echo "::warning title=TC-container incomplete::only $ran of ${#cases[@]} container cases executed; skipped: ${skipped[*]}"
+          fi
           if [ "$ran" -eq 0 ]; then
             echo "::error title=No container case ran::every TC-container case skipped — the job asserted nothing"
             exit 1
           fi
-          echo "TC-container cases executed: $ran"
+          if [ "$ran" -ne "${#cases[@]}" ]; then
+            echo "::error title=Container acceptance incomplete::expected ${#cases[@]} container cases, executed $ran; skipped: ${skipped[*]}"
+            exit 1
+          fi
 
   docker-build-arm64:
     name: Docker Build (arm64)
