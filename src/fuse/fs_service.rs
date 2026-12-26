@@ -108,10 +108,13 @@ struct MetadataIndex {
     by_name: HashMap<u64, HashMap<String, u64>>,
 }
 
-/// Entries kept in the L3 (parsed metadata) cache. Also implementation-defined
-/// (the contract only requires a bound); the cache clears on overflow, so a
+/// Entries kept in the L3 (parsed metadata) cache. The contract only requires
+/// a bound (C-4.1.3), so the size is ours to choose: matching
+/// `MAX_PREPARED_SOURCES` keeps every source row the read path can be serving
+/// resident, so a library-wide burst does not clear the table and pay a DB
+/// read plus bencode parse on every request. Clearing on overflow stays; a
 /// cold entry costs one extra parse.
-const MAX_L3_ENTRIES: usize = 64;
+const MAX_L3_ENTRIES: usize = 256;
 
 /// Most entries one `readdir` call returns.
 ///
@@ -3862,6 +3865,23 @@ mod tests {
         t
     }
 
+    /// A single-file torrent with the same `info` dict as
+    /// [`minimal_torrent_named`], plus a top-level `announce`. The
+    /// `info` dict — and therefore the info-hash — is unchanged, while the
+    /// bytes differ, so it lands as a distinct content record that shares
+    /// the first torrent's info-hash (C-3.2.3).
+    fn minimal_torrent_named_with_announce(name: &str, announce: &str) -> Vec<u8> {
+        let base = minimal_torrent_named(name);
+        let mut t = Vec::with_capacity(base.len() + announce.len() + 16);
+        t.push(b'd');
+        t.extend_from_slice(b"8:announce");
+        t.extend_from_slice(announce.len().to_string().as_bytes());
+        t.push(b':');
+        t.extend_from_slice(announce.as_bytes());
+        t.extend_from_slice(&base[1..]);
+        t
+    }
+
     fn service_with_torrent(torrent_bytes: &[u8]) -> (FsService, String, i64, Arc<Metrics>) {
         let info = TorrentInfo::from_bytes(torrent_bytes.to_vec()).expect("parse torrent");
         let info_hash = hex::encode(info.info_hash().expect("info hash"));
@@ -3936,6 +3956,168 @@ mod tests {
         assert_eq!(metrics.snapshot().l3_misses, 1);
         assert_eq!(metrics.snapshot().l3_hits, 1);
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    /// Persist `count` distinct single-file torrents and return each one's
+    /// `(info_hash, read identity)`.
+    fn persisted_identities(svc: &mut FsService, count: usize) -> Vec<(String, Arc<FileIdentity>)> {
+        (0..count)
+            .map(|i| {
+                let bytes = minimal_torrent_named(&format!("l3-{i:03}"));
+                let info_hash = info_hash_of(&bytes);
+                let (_, content_id, _) =
+                    persist_at(svc, &bytes, "l3", &format!("l3-{i:03}.torrent"));
+                (info_hash.clone(), identity_for(&info_hash, 0, content_id))
+            })
+            .collect()
+    }
+
+    /// The L3 metadata cache is bounded by `MAX_L3_ENTRIES`: inserting one
+    /// entry past the bound clears the table and keeps the new entry, so a
+    /// library larger than the bound cannot grow the cache without limit.
+    #[test]
+    fn l3_cache_clears_when_full() {
+        let mut svc = service_with_db();
+        let entries = persisted_identities(&mut svc, MAX_L3_ENTRIES + 1);
+        for (_, identity) in &entries[..MAX_L3_ENTRIES] {
+            svc.get_or_parse_torrent_info(identity)
+                .expect("parse into L3");
+        }
+        assert_eq!(
+            svc.torrent_info_cache.lock().unwrap().len(),
+            MAX_L3_ENTRIES,
+            "the cache must fill up to the bound, no further"
+        );
+
+        let (new_hash, new_identity) = &entries[MAX_L3_ENTRIES];
+        svc.get_or_parse_torrent_info(new_identity)
+            .expect("overflow insert");
+        {
+            let cache = svc.torrent_info_cache.lock().unwrap();
+            assert_eq!(
+                cache.len(),
+                1,
+                "the overflow insert must clear the table before inserting"
+            );
+            assert!(
+                cache.contains_key(new_hash),
+                "the entry that triggered the clear must survive"
+            );
+        }
+        let snapshot = svc.metrics.snapshot();
+        assert_eq!(snapshot.l3_misses, (MAX_L3_ENTRIES + 1) as u64);
+        assert_eq!(snapshot.l3_hits, 0);
+    }
+
+    /// Within the bound, a repeated read of one `info_hash` reuses the cached
+    /// metadata object; once an overflow clears the table, the same read is a
+    /// miss again and re-inserts the metadata it parsed under that `info_hash`.
+    #[test]
+    fn l3_cache_reuses_entry_until_overflow() {
+        let mut svc = service_with_db();
+        let entries = persisted_identities(&mut svc, MAX_L3_ENTRIES + 1);
+        let (first_hash, first_identity) = &entries[0];
+        let first = svc
+            .get_or_parse_torrent_info(first_identity)
+            .expect("first parse");
+        let again = svc
+            .get_or_parse_torrent_info(first_identity)
+            .expect("cached read");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "a repeat read of the same info_hash must reuse the cached metadata"
+        );
+        assert_eq!(svc.metrics.snapshot().l3_hits, 1);
+        assert_eq!(svc.metrics.snapshot().l3_misses, 1);
+
+        for (_, identity) in &entries[1..MAX_L3_ENTRIES] {
+            svc.get_or_parse_torrent_info(identity)
+                .expect("fill to bound");
+        }
+        assert_eq!(svc.torrent_info_cache.lock().unwrap().len(), MAX_L3_ENTRIES);
+        svc.get_or_parse_torrent_info(&entries[MAX_L3_ENTRIES].1)
+            .expect("overflow insert");
+        assert!(
+            !svc.torrent_info_cache
+                .lock()
+                .unwrap()
+                .contains_key(first_hash),
+            "overflow must drop the first entry"
+        );
+
+        let reparsed = svc
+            .get_or_parse_torrent_info(first_identity)
+            .expect("reparse after overflow");
+        assert_eq!(
+            hex::encode(reparsed.info_hash().expect("reparsed info hash")),
+            *first_hash,
+            "the re-parsed metadata must describe the info_hash it is cached under"
+        );
+        assert_eq!(
+            svc.torrent_info_cache.lock().unwrap().len(),
+            2,
+            "only the overflow survivor and the re-parsed entry remain"
+        );
+        let snapshot = svc.metrics.snapshot();
+        assert_eq!(snapshot.l3_misses, (MAX_L3_ENTRIES + 2) as u64);
+        assert_eq!(snapshot.l3_hits, 1);
+    }
+
+    /// The L3 cache is keyed by `info_hash`, not by content record: a read of
+    /// one content record and a read of a sibling content record with the
+    /// same `info_hash` (e.g. torrents differing only in `announce`) must
+    /// share one parse, not re-read the DB and re-parse per record.
+    #[test]
+    fn l3_cache_reuses_entry_across_content_records() {
+        let mut svc = service_with_db();
+        let plain = minimal_torrent_named("l3-shared");
+        let tracked =
+            minimal_torrent_named_with_announce("l3-shared", "http://tracker.example/announce");
+        let shared_hash = info_hash_of(&plain);
+        assert_eq!(
+            info_hash_of(&tracked),
+            shared_hash,
+            "the announce field must not change the info_hash"
+        );
+        assert_ne!(plain, tracked, "the two torrents must have distinct bytes");
+
+        let (_, content_plain, _) = persist_at(&mut svc, &plain, "l3", "l3-shared-plain.torrent");
+        let (_, content_tracked, _) =
+            persist_at(&mut svc, &tracked, "l3", "l3-shared-tracked.torrent");
+        assert_ne!(
+            content_plain, content_tracked,
+            "distinct bytes must land as distinct content records"
+        );
+        let plain_identity = identity_for(&shared_hash, 0, content_plain);
+        let tracked_identity = identity_for(&shared_hash, 0, content_tracked);
+
+        let first = svc
+            .get_or_parse_torrent_info(&plain_identity)
+            .expect("parse first content record");
+        assert_eq!(svc.metrics.snapshot().l3_misses, 1);
+        assert_eq!(svc.metrics.snapshot().l3_hits, 0);
+
+        let second = svc
+            .get_or_parse_torrent_info(&tracked_identity)
+            .expect("read sibling content record");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a sibling content record of the same info_hash must reuse the cached parse"
+        );
+        assert_eq!(
+            svc.metrics.snapshot().l3_hits,
+            1,
+            "the sibling read must count as an L3 hit"
+        );
+        assert_eq!(
+            svc.metrics.snapshot().l3_misses,
+            1,
+            "the sibling read must not re-read the DB or re-parse"
+        );
+        assert_eq!(
+            hex::encode(second.info_hash().expect("cached info hash")),
+            shared_hash
+        );
     }
 
     #[test]
