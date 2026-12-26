@@ -116,4 +116,99 @@ mod tests {
         assert_eq!(e, libc::ENODATA);
         assert_ne!(e, libc::EIO);
     }
+
+    /// Every variant has an explicitly frozen errno in C-2.3; pin the whole
+    /// table so a single swapped arm (e.g. `PermissionDenied` → EPERM or
+    /// `CorruptTorrent` → EIO) fails here.
+    #[test]
+    fn every_error_maps_to_its_contract_errno() {
+        let cases: [(&str, FsError, libc::c_int); 25] = [
+            ("NotFound", FsError::NotFound, libc::ENOENT),
+            ("NotDirectory", FsError::NotDirectory, libc::ENOTDIR),
+            ("IsDirectory", FsError::IsDirectory, libc::EISDIR),
+            ("AlreadyExists", FsError::AlreadyExists, libc::EEXIST),
+            (
+                "DirectoryNotEmpty",
+                FsError::DirectoryNotEmpty,
+                libc::ENOTEMPTY,
+            ),
+            ("StaleHandle", FsError::StaleHandle, libc::ESTALE),
+            ("PermissionDenied", FsError::PermissionDenied, libc::EACCES),
+            (
+                "ReadOnlyFileSystem",
+                FsError::ReadOnlyFileSystem,
+                libc::EROFS,
+            ),
+            ("NotPermitted", FsError::NotPermitted, libc::EPERM),
+            ("InvalidArgument", FsError::InvalidArgument, libc::EINVAL),
+            (
+                "FileTooLarge",
+                FsError::FileTooLarge("2 GiB".to_string()),
+                libc::EFBIG,
+            ),
+            ("NameTooLong", FsError::NameTooLong, libc::ENAMETOOLONG),
+            (
+                "CorruptTorrent",
+                FsError::CorruptTorrent("bad bencode".to_string()),
+                libc::EINVAL,
+            ),
+            (
+                "CorruptPiece",
+                FsError::CorruptPiece("hash mismatch".to_string()),
+                libc::EIO,
+            ),
+            (
+                "Database",
+                FsError::Database("locked".to_string()),
+                libc::EIO,
+            ),
+            ("Migration", FsError::Migration("v5".to_string()), libc::EIO),
+            (
+                "NoPeers",
+                FsError::NoPeers("zero peers".to_string()),
+                libc::ENODATA,
+            ),
+            (
+                "PieceNotReady",
+                FsError::PieceNotReady("piece 3".to_string()),
+                libc::EIO,
+            ),
+            (
+                "DownloadTimeout",
+                FsError::DownloadTimeout("slow".to_string()),
+                libc::ENODATA,
+            ),
+            (
+                "DownloadFailed",
+                FsError::DownloadFailed("engine error".to_string()),
+                libc::EIO,
+            ),
+            ("Io", FsError::Io("disk error".to_string()), libc::EIO),
+            (
+                "NoSpace",
+                FsError::NoSpace("disk full".to_string()),
+                libc::ENOSPC,
+            ),
+            (
+                "OutOfMemory",
+                FsError::OutOfMemory("oom".to_string()),
+                libc::ENOMEM,
+            ),
+            (
+                "Internal",
+                FsError::Internal("invariant".to_string()),
+                libc::EIO,
+            ),
+            ("LockPoisoned", FsError::LockPoisoned, libc::EIO),
+        ];
+
+        for (name, error, expected) in cases {
+            let mapped: libc::c_int = error.into();
+            assert_eq!(
+                mapped, expected,
+                "wrong errno for {}: expected {}, got {}",
+                name, expected, mapped
+            );
+        }
+    }
 }

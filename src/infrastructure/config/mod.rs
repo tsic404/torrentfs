@@ -955,4 +955,56 @@ backward_priority = 1
             .expect("zero must still mean the default");
         assert_eq!(zeros.concurrency.download_workers, Some(0));
     }
+
+    #[test]
+    fn to_settings_json_wires_sections_to_their_libtorrent_keys() {
+        let config: TorrentfsConfig = toml::from_str(
+            r#"
+[auto_manage]
+auto_manage_prefer_seeds = false
+share_ratio_limit = 1.5
+seed_time_ratio_limit = 2.5
+
+[local_discovery]
+upnp_enabled = false
+natpmp_enabled = true
+
+[proxy]
+host = "127.0.0.1"
+port = 1080
+type = "socks5"
+force_proxy = false
+"#,
+        )
+        .unwrap();
+
+        let settings: serde_json::Value = serde_json::from_str(&config.to_settings_json()).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "auto_manage_prefer_seeds": false,
+                "share_ratio_limit": 1.5,
+                "seed_time_ratio_limit": 2.5,
+                "enable_upnp": false,
+                "enable_natpmp": true,
+                "proxy_hostname": "127.0.0.1",
+                "proxy_port": 1080,
+                "proxy_type": "socks5",
+                "force_proxy": false,
+            })
+        );
+    }
+
+    #[test]
+    fn config_from_file_reports_out_of_range_enum_with_field_and_legal_values() {
+        let err = load_config("[algorithms]\nsuggest_mode = 9\n")
+            .expect_err("out-of-range enum must fail config load");
+        match err {
+            TorrentError::ConfigError(message) => assert_eq!(
+                message,
+                "enum value for `algorithms.suggest_mode` out of range: legal values are {0, 1}"
+            ),
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
 }
