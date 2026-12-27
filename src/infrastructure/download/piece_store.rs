@@ -11,11 +11,69 @@
 //! remains a shared `Arc<Mutex<_>>` so the FUSE layer can still read cache
 //! summary / on-disk presence non-blockingly (`.stats`, `pieces_on_disk`).
 
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{TorrentError, TorrentResult};
 use crate::infrastructure::cache::CacheManager;
-use crate::infrastructure::metadata::TorrentInfo;
+use crate::infrastructure::metadata::{TorrentInfo, TorrentLayout};
+
+/// Result of a synchronous L2 (disk piece cache) read on the FUSE dispatch
+/// thread.
+#[derive(Debug)]
+pub enum CachedRangeRead {
+    /// The requested range is empty (starts at or past the file end).
+    Empty,
+    /// Every piece in the range was complete on disk and the requested bytes
+    /// were copied into the buffer.
+    Ready(Vec<u8>),
+    /// A piece in the range is missing, truncated or not verified; the caller
+    /// must take the deferred download path.
+    Miss,
+}
+
+/// Geometry of a file byte range mapped onto the torrent's piece grid.
+struct RangePieceSpan {
+    absolute_offset: u64,
+    end_offset: u64,
+    start_piece: i32,
+    end_piece: i32,
+}
+
+/// Map a file range to its absolute torrent byte range and piece span.
+/// Returns `None` when the range holds no bytes to read: the file index is
+/// unknown, the offset is at or past the file end, the size is zero, or the
+/// span falls outside the piece grid.
+fn span_for_read(
+    layout: &TorrentLayout,
+    file_index: i32,
+    offset: u64,
+    size: u32,
+) -> Option<RangePieceSpan> {
+    let (file_start, file_end) = layout.file_range(file_index)?;
+    let absolute_offset = file_start.checked_add(offset)?;
+    if absolute_offset >= file_end || size == 0 {
+        return None;
+    }
+    let read_size = std::cmp::min(size as u64, file_end - absolute_offset);
+    let end_offset = absolute_offset + read_size;
+    let start_piece = (absolute_offset / layout.piece_length) as i32;
+    let end_piece = std::cmp::min(
+        ((end_offset - 1) / layout.piece_length) as i32,
+        layout.num_pieces - 1,
+    );
+    if start_piece > end_piece || start_piece >= layout.num_pieces {
+        return None;
+    }
+    Some(RangePieceSpan {
+        absolute_offset,
+        end_offset,
+        start_piece,
+        end_piece,
+    })
+}
 
 #[derive(Clone)]
 pub struct PieceStore {
@@ -196,6 +254,117 @@ impl PieceStore {
         let _lock_guard = PieceReadLockGuard::new(info_hash_hex);
         let cache = self.cache.lock().map_err(|_| Self::poisoned())?;
         cache.read_piece_range(piece_key, offset, size)
+    }
+
+    /// Read a byte range from complete disk-cache pieces on the caller's
+    /// thread (C-4.1.2): the L2 precheck and the disk read both happen here,
+    /// with no engine command round-trip and no network access.
+    ///
+    /// Only the requested bytes are read, even when the range spans several
+    /// pieces. A missing/truncated piece file or an incomplete record returns
+    /// [`CachedRangeRead::Miss`], so the caller falls back to the deferred
+    /// path that can download or recheck the piece.
+    pub fn read_cached_range(
+        &self,
+        info: &TorrentInfo,
+        file_index: i32,
+        offset: u64,
+        size: u32,
+    ) -> TorrentResult<CachedRangeRead> {
+        let layout = info.layout()?;
+        if layout.num_pieces <= 0 || layout.piece_length == 0 {
+            return Ok(CachedRangeRead::Miss);
+        }
+        let Some(span) = span_for_read(&layout, file_index, offset, size) else {
+            return Ok(CachedRangeRead::Empty);
+        };
+
+        struct CachedPiece {
+            piece_idx: i32,
+            piece_key: String,
+            path: PathBuf,
+            expected: u64,
+        }
+
+        let piece_count = (span.end_piece - span.start_piece + 1) as usize;
+        let mut pieces = Vec::with_capacity(piece_count);
+        {
+            let cache = self.cache.lock().map_err(|_| Self::poisoned())?;
+            for piece_idx in span.start_piece..=span.end_piece {
+                let piece_key = Self::piece_key(&layout.info_hash_hex, piece_idx);
+                let expected = Self::expected_piece_size(
+                    piece_idx,
+                    layout.piece_length,
+                    layout.num_pieces,
+                    layout.total_size,
+                );
+                if !cache.is_piece_verified(&piece_key)
+                    || !cache
+                        .piece_metadata_size(&piece_key)
+                        .is_some_and(|size| size >= expected)
+                {
+                    return Ok(CachedRangeRead::Miss);
+                }
+                let Some(path) = cache.piece_path(&piece_key) else {
+                    return Ok(CachedRangeRead::Miss);
+                };
+                pieces.push(CachedPiece {
+                    piece_idx,
+                    piece_key,
+                    path,
+                    expected,
+                });
+            }
+        }
+
+        // Same per-info-hash shared lock as `read_piece`, so a concurrent
+        // `write_piece` on libtorrent's disk thread cannot expose a
+        // partially written piece file while we read it.
+        let _lock_guard = PieceReadLockGuard::new(&layout.info_hash_hex);
+        let request_len = (span.end_offset - span.absolute_offset) as usize;
+        let mut data = vec![0u8; request_len];
+        let mut filled = 0usize;
+        let mut cursor = span.absolute_offset;
+        for piece in &pieces {
+            let piece_start = piece.piece_idx as u64 * layout.piece_length;
+            let piece_end = piece_start + piece.expected;
+            let chunk_start = cursor.max(piece_start);
+            let chunk_end = span.end_offset.min(piece_end);
+            if chunk_end <= chunk_start {
+                continue;
+            }
+            let chunk_len = (chunk_end - chunk_start) as usize;
+            let Ok(file) = File::open(&piece.path) else {
+                return Ok(CachedRangeRead::Miss);
+            };
+            let Ok(metadata) = file.metadata() else {
+                return Ok(CachedRangeRead::Miss);
+            };
+            if metadata.len() < piece.expected {
+                return Ok(CachedRangeRead::Miss);
+            }
+            let piece_offset = chunk_start - piece_start;
+            if file
+                .read_exact_at(&mut data[filled..filled + chunk_len], piece_offset)
+                .is_err()
+            {
+                return Ok(CachedRangeRead::Miss);
+            }
+            filled += chunk_len;
+            cursor = chunk_end;
+        }
+        if filled != request_len {
+            return Ok(CachedRangeRead::Miss);
+        }
+
+        // A successful L2 hit refreshes each read piece's access record
+        // (C-5.1.4), including the hit count `.stats` reports.
+        if let Ok(mut cache) = self.cache.lock() {
+            for piece in &pieces {
+                let _ = cache.record_access(&piece.piece_key);
+            }
+        }
+        Ok(CachedRangeRead::Ready(data))
     }
 
     /// Register a newly-downloaded piece in the cache: records its size in
@@ -397,43 +566,24 @@ impl PieceStore {
         offset: u64,
         size: u32,
     ) -> TorrentResult<bool> {
-        let info_hash = hex::encode(info.info_hash()?);
-        let piece_length = info.piece_length() as u64;
-        let num_pieces = info.num_pieces() as i32;
+        let layout = info.layout()?;
 
-        if num_pieces <= 0 || piece_length == 0 {
+        if layout.num_pieces <= 0 || layout.piece_length == 0 {
             return Ok(false);
         }
 
-        let files = info.files()?;
-        let file_start_offset: u64 = files.iter().take(file_index as usize).map(|f| f.size).sum();
-        let file_size = files.get(file_index as usize).map(|f| f.size).unwrap_or(0);
-
-        let absolute_offset = file_start_offset + offset;
-        let file_end = file_start_offset + file_size;
-        if absolute_offset >= file_end || size == 0 {
+        let Some(span) = span_for_read(&layout, file_index, offset, size) else {
             return Ok(true); // empty range, nothing to check
-        }
-
-        let size = std::cmp::min(size as u64, file_end - absolute_offset) as u32;
-        let start_piece = (absolute_offset / piece_length) as i32;
-        let end_offset = absolute_offset + size as u64;
-        let end_piece = std::cmp::min(((end_offset - 1) / piece_length) as i32, num_pieces - 1);
-
-        if start_piece > end_piece || start_piece >= num_pieces {
-            return Ok(true);
-        }
-
-        let total_size = info.total_size();
-        for piece_idx in start_piece..=end_piece {
-            let piece_key = Self::piece_key(&info_hash, piece_idx);
+        };
+        for piece_idx in span.start_piece..=span.end_piece {
+            let piece_key = Self::piece_key(&layout.info_hash_hex, piece_idx);
             if !Self::is_piece_complete_in_cache(
                 cache,
                 &piece_key,
                 piece_idx,
-                piece_length,
-                num_pieces,
-                total_size,
+                layout.piece_length,
+                layout.num_pieces,
+                layout.total_size,
             ) {
                 return Ok(false);
             }
@@ -928,6 +1078,244 @@ mod tests {
             partial.len() < 4096,
             "the failed piece is short and must not be served as a full piece"
         );
+        Ok(())
+    }
+
+    /// Build a single-file torrent (`range.bin`) whose piece hashes match the
+    /// deterministic content this helper returns alongside the bencode bytes.
+    fn range_torrent(piece_length: usize, num_pieces: usize) -> (Vec<u8>, Vec<u8>) {
+        let total = piece_length * num_pieces;
+        let content: Vec<u8> = (0..total)
+            .map(|i| {
+                // Mix the piece index into every byte so adjacent pieces
+                // differ; with a purely periodic pattern a wrong-piece read
+                // would still match the expected bytes.
+                let piece = (i / piece_length) as u8;
+                (i as u8)
+                    .wrapping_mul(31)
+                    .wrapping_add(7)
+                    .wrapping_add(piece.wrapping_mul(97))
+            })
+            .collect();
+        let mut hashes = Vec::with_capacity(20 * num_pieces);
+        for piece in 0..num_pieces {
+            let mut hasher = sha1_smol::Sha1::new();
+            hasher.update(&content[piece * piece_length..(piece + 1) * piece_length]);
+            hashes.extend_from_slice(&hasher.digest().bytes());
+        }
+        let announce = "http://127.0.0.1:0/announce";
+        let mut torrent = Vec::new();
+        torrent.push(b'd');
+        torrent.extend_from_slice(b"8:announce");
+        torrent.extend_from_slice(announce.len().to_string().as_bytes());
+        torrent.push(b':');
+        torrent.extend_from_slice(announce.as_bytes());
+        torrent.extend_from_slice(b"4:infod");
+        torrent.extend_from_slice(b"6:lengthi");
+        torrent.extend_from_slice(total.to_string().as_bytes());
+        torrent.push(b'e');
+        torrent.extend_from_slice(b"4:name9:range.bin");
+        torrent.extend_from_slice(b"12:piece lengthi");
+        torrent.extend_from_slice(piece_length.to_string().as_bytes());
+        torrent.push(b'e');
+        torrent.extend_from_slice(b"6:pieces");
+        torrent.extend_from_slice(hashes.len().to_string().as_bytes());
+        torrent.push(b':');
+        torrent.extend_from_slice(&hashes);
+        torrent.extend_from_slice(b"ee");
+        (torrent, content)
+    }
+
+    fn store_two_cached_pieces(
+        store: &PieceStore,
+        info: &TorrentInfo,
+        content: &[u8],
+        piece_length: usize,
+    ) -> TorrentResult<String> {
+        let info_hash = hex::encode(info.info_hash()?);
+        for piece_idx in 0..2i32 {
+            let key = PieceStore::piece_key(&info_hash, piece_idx);
+            let path = {
+                let cache = store.cache_manager();
+                let c = cache.lock().map_err(|_| PieceStore::poisoned())?;
+                c.ensure_piece_dir(&key)?
+            };
+            let start = piece_idx as usize * piece_length;
+            std::fs::write(&path, &content[start..start + piece_length])?;
+            store.register_piece(&info_hash, piece_idx, piece_length as u64)?;
+        }
+        Ok(info_hash)
+    }
+
+    /// C-4.1.2: a complete L2 range is served on the calling thread with only
+    /// the requested bytes read, even when the range crosses a piece boundary,
+    /// and each piece's access record is refreshed (C-5.1.4).
+    #[test]
+    fn read_cached_range_serves_cross_piece_range_and_refreshes_hits() -> TorrentResult<()> {
+        let piece_length = 16_384usize;
+        let (torrent, content) = range_torrent(piece_length, 2);
+        assert_ne!(
+            &content[..piece_length],
+            &content[piece_length..piece_length * 2],
+            "adjacent pieces must differ so a wrong-piece read cannot match"
+        );
+        let info = TorrentInfo::from_bytes(torrent)?;
+        let temp_dir = TempDir::new().unwrap();
+        let cache = Arc::new(Mutex::new(CacheManager::new(temp_dir.path(), 1024 * 1024)?));
+        let store = PieceStore::new(cache);
+        let info_hash = store_two_cached_pieces(&store, &info, &content, piece_length)?;
+
+        let offset = (piece_length - 100) as u64;
+        match store.read_cached_range(&info, 0, offset, 300)? {
+            CachedRangeRead::Ready(data) => {
+                assert_eq!(data, &content[offset as usize..offset as usize + 300]);
+            }
+            other => panic!("expected Ready for a complete range, got {other:?}"),
+        }
+
+        let first_key = PieceStore::piece_key(&info_hash, 0);
+        let second_key = PieceStore::piece_key(&info_hash, 1);
+        {
+            let cache = store.cache_manager();
+            let c = cache.lock().map_err(|_| PieceStore::poisoned())?;
+            assert_eq!(c.piece_hit_count(&first_key), 1);
+            assert_eq!(c.piece_hit_count(&second_key), 1);
+        }
+
+        // A second hit refreshes both records again.
+        assert!(matches!(
+            store.read_cached_range(&info, 0, offset, 300)?,
+            CachedRangeRead::Ready(_)
+        ));
+        let cache = store.cache_manager();
+        let c = cache.lock().map_err(|_| PieceStore::poisoned())?;
+        assert_eq!(c.piece_hit_count(&first_key), 2);
+        assert_eq!(c.piece_hit_count(&second_key), 2);
+        Ok(())
+    }
+
+    /// A missing, unregistered or truncated piece turns the range into a
+    /// `Miss` so the caller falls back to the deferred download path.
+    #[test]
+    fn read_cached_range_misses_when_a_piece_is_missing_or_truncated() -> TorrentResult<()> {
+        let piece_length = 16_384usize;
+        let (torrent, content) = range_torrent(piece_length, 2);
+        let info = TorrentInfo::from_bytes(torrent)?;
+        let temp_dir = TempDir::new().unwrap();
+        let cache = Arc::new(Mutex::new(CacheManager::new(temp_dir.path(), 1024 * 1024)?));
+        let store = PieceStore::new(cache);
+
+        // Nothing cached yet → miss.
+        assert!(matches!(
+            store.read_cached_range(&info, 0, 0, 128)?,
+            CachedRangeRead::Miss
+        ));
+
+        let info_hash = store_two_cached_pieces(&store, &info, &content, piece_length)?;
+        assert!(matches!(
+            store.read_cached_range(&info, 0, 0, 128)?,
+            CachedRangeRead::Ready(_)
+        ));
+
+        // Truncate the second piece: a range touching it must miss, while a
+        // range wholly inside piece 0 still hits.
+        let second_key = PieceStore::piece_key(&info_hash, 1);
+        let second_path = {
+            let cache = store.cache_manager();
+            let c = cache.lock().map_err(|_| PieceStore::poisoned())?;
+            c.piece_path(&second_key).expect("valid piece key")
+        };
+        std::fs::write(&second_path, b"short")?;
+        assert!(matches!(
+            store.read_cached_range(&info, 0, 0, 128)?,
+            CachedRangeRead::Ready(_)
+        ));
+        assert!(matches!(
+            store.read_cached_range(&info, 0, piece_length as u64, 128)?,
+            CachedRangeRead::Miss
+        ));
+
+        // Removing a registered piece must also miss rather than serve stale
+        // metadata.
+        std::fs::remove_file(&second_path)?;
+        assert!(matches!(
+            store.read_cached_range(&info, 0, piece_length as u64, 128)?,
+            CachedRangeRead::Miss
+        ));
+        Ok(())
+    }
+
+    /// Offset at or past the file end is an empty range (`Empty`), distinct
+    /// from a cache miss.
+    #[test]
+    fn read_cached_range_reports_empty_past_eof() -> TorrentResult<()> {
+        let piece_length = 16_384usize;
+        let (torrent, _content) = range_torrent(piece_length, 2);
+        let info = TorrentInfo::from_bytes(torrent)?;
+        let temp_dir = TempDir::new().unwrap();
+        let cache = Arc::new(Mutex::new(CacheManager::new(temp_dir.path(), 1024 * 1024)?));
+        let store = PieceStore::new(cache);
+
+        assert!(matches!(
+            store.read_cached_range(&info, 0, (piece_length * 2) as u64, 1)?,
+            CachedRangeRead::Empty
+        ));
+        assert!(matches!(
+            store.read_cached_range(&info, 0, 0, 0)?,
+            CachedRangeRead::Empty
+        ));
+        Ok(())
+    }
+
+    /// The geometry cache must not change the L2 precheck's answer: all
+    /// pieces registered and on disk → true; a missing file → false; an empty
+    /// range → true.
+    #[test]
+    fn pieces_on_disk_matches_cached_layout() -> TorrentResult<()> {
+        let piece_length = 16_384usize;
+        let (torrent, content) = range_torrent(piece_length, 2);
+        let info = TorrentInfo::from_bytes(torrent)?;
+        let temp_dir = TempDir::new().unwrap();
+        let cache = Arc::new(Mutex::new(CacheManager::new(temp_dir.path(), 1024 * 1024)?));
+        let store = PieceStore::new(cache);
+        let info_hash = store_two_cached_pieces(&store, &info, &content, piece_length)?;
+
+        {
+            let cache = store.cache_manager();
+            let c = cache.lock().map_err(|_| PieceStore::poisoned())?;
+            assert!(PieceStore::pieces_on_disk(&c, &info, 0, 0, 128)?);
+            assert!(PieceStore::pieces_on_disk(
+                &c,
+                &info,
+                0,
+                (piece_length - 100) as u64,
+                300
+            )?);
+            assert!(PieceStore::pieces_on_disk(
+                &c,
+                &info,
+                0,
+                (piece_length * 2) as u64,
+                1
+            )?);
+        }
+
+        let second_key = PieceStore::piece_key(&info_hash, 1);
+        let second_path = {
+            let cache = store.cache_manager();
+            let c = cache.lock().map_err(|_| PieceStore::poisoned())?;
+            c.piece_path(&second_key).expect("valid piece key")
+        };
+        std::fs::remove_file(&second_path)?;
+        let cache = store.cache_manager();
+        let c = cache.lock().map_err(|_| PieceStore::poisoned())?;
+        assert!(!PieceStore::pieces_on_disk(
+            &c,
+            &info,
+            0,
+            (piece_length - 100) as u64,
+            300
+        )?);
         Ok(())
     }
 }

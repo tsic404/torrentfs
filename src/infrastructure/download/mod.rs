@@ -17,6 +17,6 @@ pub use engine::{
     Command as DownloadCommand, DownloadEngine, DownloadSnapshot, WaitingReads, ENGINE_THREAD_NAME,
 };
 pub use piece_scheduler::{PiecePriorityConfig, PieceScheduler, PieceStatus};
-pub use piece_store::PieceStore;
+pub use piece_store::{CachedRangeRead, PieceStore};
 pub use session::{Session, TorrentHandle};
 pub use types::{FilePieceInfo, SessionStats, TorrentState, TorrentStatus};

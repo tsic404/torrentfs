@@ -3147,6 +3147,11 @@ fn get_torrent_counts_by_status__counts_source_entries_not_content_rows() {
         (1, 2, 1, 0, 4),
         "pending, downloading, seeding, error, total counts source entries"
     );
+    assert_eq!(
+        db.count_unique_info_hashes().unwrap(),
+        3,
+        "unique count deduplicates source entries sharing one content row"
+    );
 }
 
 #[test]
