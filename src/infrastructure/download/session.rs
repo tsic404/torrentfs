@@ -605,3 +605,254 @@ impl Drop for TorrentHandle {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::metadata::TrackerEntry;
+    use crate::TorrentInfo;
+    use std::time::{Duration, Instant};
+
+    fn quiet_config() -> TorrentfsConfig {
+        let mut config = TorrentfsConfig::default_config();
+        config.dht.enabled = Some(false);
+        config.local_discovery.lsd_enabled = Some(false);
+        config.local_discovery.upnp_enabled = Some(false);
+        config.local_discovery.natpmp_enabled = Some(false);
+        config.connections.listen_interfaces = Some("127.0.0.1:0".to_string());
+        config.connections.allow_multiple_connections_per_ip = Some(true);
+        config.performance.aio_threads = Some(2);
+        config
+    }
+
+    fn single_piece_torrent() -> TorrentInfo {
+        let content = vec![b'X'; 16_384];
+        let mut hasher = sha1_smol::Sha1::new();
+        hasher.update(&content);
+        let hash = hasher.digest().bytes();
+        let announce = "http://127.0.0.1:0/announce";
+        let mut torrent = Vec::new();
+        torrent.push(b'd');
+        torrent.extend_from_slice(b"8:announce");
+        torrent.extend_from_slice(announce.len().to_string().as_bytes());
+        torrent.push(b':');
+        torrent.extend_from_slice(announce.as_bytes());
+        torrent.extend_from_slice(b"4:infod");
+        torrent.extend_from_slice(b"6:lengthi16384e");
+        torrent.extend_from_slice(b"4:name9:piece.bin");
+        torrent.extend_from_slice(b"12:piece lengthi16384e");
+        torrent.extend_from_slice(b"6:pieces20:");
+        torrent.extend_from_slice(&hash);
+        torrent.extend_from_slice(b"ee");
+        TorrentInfo::from_bytes(torrent).expect("parse torrent")
+    }
+
+    struct Fixture {
+        session: Session,
+        save_dir: tempfile::TempDir,
+    }
+
+    fn add_handle() -> (Fixture, TorrentHandle, TorrentInfo) {
+        let save_dir = tempfile::tempdir().expect("temp save dir");
+        let info = single_piece_torrent();
+        let mut session = Session::new(&quiet_config()).expect("create session");
+        let handle = session
+            .add_torrent(&info, save_dir.path())
+            .expect("add torrent");
+        (Fixture { session, save_dir }, handle, info)
+    }
+
+    fn wait_for_status(handle: &TorrentHandle) -> TorrentStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(status) = handle.status() {
+                if !matches!(
+                    status.state,
+                    TorrentState::CheckingFiles
+                        | TorrentState::QueuedForChecking
+                        | TorrentState::Allocating
+                        | TorrentState::CheckingResumeData
+                ) {
+                    return status;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "torrent never left the checking state"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn added_torrent_exposes_its_info_hash_and_parsed_size() {
+        let (_fixture, handle, info) = add_handle();
+        assert_eq!(handle.info_hash(), hex::encode(info.info_hash().unwrap()));
+        assert!(handle.is_valid());
+
+        let (piece_length, num_pieces) = handle.get_torrent_info().expect("torrent info");
+        assert_eq!(piece_length, 16_384);
+        assert_eq!(num_pieces, 1);
+
+        let status = wait_for_status(&handle);
+        let total: u64 = 16_384;
+        assert_eq!(status.total, total);
+        assert_eq!(status.total_done, 0);
+        assert!(matches!(
+            status.state,
+            TorrentState::Downloading
+                | TorrentState::Finished
+                | TorrentState::Seeding
+                | TorrentState::DownloadingMetadata
+        ));
+    }
+
+    #[test]
+    fn get_file_piece_info__maps_the_files_piece_range_and_rejects_invalid_indices() {
+        let (_fixture, handle, _info) = add_handle();
+        let info = handle
+            .get_file_piece_info(0)
+            .expect("first file piece info");
+        assert_eq!(info.first_piece, 0);
+        assert_eq!(info.num_pieces, 1);
+        assert_eq!(info.file_offset, 0);
+
+        match handle.get_file_piece_info(-1) {
+            Err(TorrentError::InvalidFile(message)) => {
+                assert_eq!(message, "negative file index -1")
+            }
+            other => panic!("expected invalid-file error for negative index, got {other:?}"),
+        }
+        match handle.get_file_piece_info(1) {
+            Err(TorrentError::Unknown { code, message }) => {
+                assert_ne!(code, 0);
+                assert_eq!(message, "Failed to get file piece info");
+            }
+            other => panic!("expected unknown error for out-of-range index, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn piece_controls__accept_the_valid_piece_and_report_missing_pieces_as_absent() {
+        let (_fixture, handle, _info) = add_handle();
+        assert!(handle.set_all_piece_priorities(0));
+        assert!(handle.set_piece_priority(0, 4));
+        assert!(handle.set_piece_deadline(0, 1_000));
+        assert!(handle.unset_flags(1 << 1));
+        assert!(handle.force_recheck());
+        assert!(!handle.have_piece(-1));
+        assert!(!handle.have_piece(99));
+    }
+
+    #[test]
+    fn pause_for_test__pauses_and_resume_clears_the_pause() {
+        let (_fixture, handle, _info) = add_handle();
+        wait_for_status(&handle);
+
+        assert!(!handle.is_paused());
+        handle.pause_for_test();
+        assert!(handle.is_paused());
+        handle.clear_error();
+        handle.resume();
+        assert!(!handle.is_paused());
+    }
+
+    #[test]
+    fn replace_trackers__round_trips_through_trackers_json() {
+        let (_fixture, handle, _info) = add_handle();
+        let trackers = vec![
+            TrackerEntry {
+                tier: 0,
+                url: "http://127.0.0.1:1/announce".to_string(),
+            },
+            TrackerEntry {
+                tier: 1,
+                url: "udp://127.0.0.1:2/announce".to_string(),
+            },
+        ];
+        assert!(handle.replace_trackers(&trackers));
+
+        let mut live = handle.trackers().expect("query trackers");
+        live.sort_by_key(|t| t.tier);
+        assert_eq!(live, trackers);
+        assert!(handle.force_reannounce());
+    }
+
+    #[test]
+    fn removed_handle__reports_errors_instead_of_panicking() {
+        let (mut fixture, handle, _info) = add_handle();
+        let handle = fixture.session.remove_torrent(handle, false);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while handle.is_valid() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!handle.is_valid());
+        match handle.status() {
+            Err(TorrentError::Unknown { code, message }) => {
+                assert_ne!(code, 0);
+                assert_eq!(message, "Failed to get torrent status");
+            }
+            other => panic!("expected status error after removal, got {other:?}"),
+        }
+        match handle.get_torrent_info() {
+            Err(TorrentError::Unknown { code, message }) => {
+                assert_ne!(code, 0);
+                assert_eq!(message, "Failed to get torrent info from handle");
+            }
+            other => panic!("expected torrent-info error after removal, got {other:?}"),
+        }
+        match handle.trackers() {
+            Err(TorrentError::ParseError(message)) => assert_eq!(message, "Invalid torrent handle"),
+            other => panic!("expected tracker error after removal, got {other:?}"),
+        }
+        assert!(!handle.replace_trackers(&[TrackerEntry {
+            tier: 0,
+            url: "http://127.0.0.1:1/announce".to_string(),
+        }]));
+        assert!(!handle.force_reannounce());
+        assert!(!handle.set_piece_priority(0, 4));
+        assert!(!handle.set_piece_deadline(0, 1_000));
+        assert!(!handle.set_all_piece_priorities(0));
+        assert!(!handle.unset_flags(1 << 1));
+        assert!(!handle.force_recheck());
+        assert!(!handle.have_piece(0));
+        handle.clear_error();
+        handle.resume();
+    }
+
+    #[test]
+    fn custom_storage__rejects_a_piece_cache_dir_with_a_null_byte() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let config = quiet_config();
+        let bad = Path::new(OsStr::from_bytes(b"cache\0dir"));
+        match Session::new_with_custom_storage(&config, bad) {
+            Err(TorrentError::InvalidFile(message)) => {
+                assert_eq!(message, "Cache dir contains null byte")
+            }
+            other => panic!(
+                "expected invalid-file error for NUL cache dir, got {:?}",
+                other.err()
+            ),
+        }
+    }
+
+    #[test]
+    fn add_torrent__rejects_a_save_path_with_a_null_byte() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let mut session = Session::new(&quiet_config()).expect("create session");
+        let info = single_piece_torrent();
+        let bad = Path::new(OsStr::from_bytes(b"save\0dir"));
+        match session.add_torrent(&info, bad) {
+            Err(TorrentError::InvalidFile(message)) => {
+                assert_eq!(message, "Save path contains null byte")
+            }
+            other => panic!(
+                "expected invalid-file error for NUL save path, got {:?}",
+                other.err()
+            ),
+        }
+    }
+}

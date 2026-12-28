@@ -64,3 +64,33 @@ pub struct FilePieceInfo {
     pub num_pieces: i64,
     pub file_offset: i64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn torrent_state_from_ffi_code__maps_every_known_state() {
+        assert_eq!(TorrentState::from(0), TorrentState::QueuedForChecking);
+        assert_eq!(TorrentState::from(1), TorrentState::CheckingFiles);
+        assert_eq!(TorrentState::from(2), TorrentState::DownloadingMetadata);
+        assert_eq!(TorrentState::from(3), TorrentState::Downloading);
+        assert_eq!(TorrentState::from(4), TorrentState::Finished);
+        assert_eq!(TorrentState::from(5), TorrentState::Seeding);
+        assert_eq!(TorrentState::from(6), TorrentState::Allocating);
+        assert_eq!(TorrentState::from(7), TorrentState::CheckingResumeData);
+    }
+
+    #[test]
+    fn torrent_state_from_ffi_code__falls_back_to_unknown_outside_the_table() {
+        // A new libtorrent state or a negative error code must not alias one
+        // of the real states.
+        for code in [-1, 8, 42, i32::MAX, i32::MIN] {
+            assert_eq!(
+                TorrentState::from(code),
+                TorrentState::Unknown,
+                "code {code} must map to Unknown"
+            );
+        }
+    }
+}

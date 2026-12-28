@@ -847,4 +847,291 @@ mod tests {
             None
         );
     }
+
+    // ── Inode tree operations ──
+
+    fn manager_with_paths() -> InodeManager {
+        let mut manager = InodeManager::new(Duration::from_secs(0));
+        manager.inodes.insert(
+            100,
+            InodeData::Directory {
+                parent: METADATA_INO,
+                name: "library".to_string(),
+            },
+        );
+        manager.inodes.insert(
+            101,
+            InodeData::Directory {
+                parent: 100,
+                name: "sub".to_string(),
+            },
+        );
+        manager.inodes.insert(
+            102,
+            InodeData::File {
+                parent: 101,
+                name: "seed.torrent".to_string(),
+                data: vec![1, 2, 3],
+                unlinked: false,
+            },
+        );
+        manager.inodes.insert(
+            103,
+            InodeData::Directory {
+                parent: DATA_INO,
+                name: "orphan".to_string(),
+            },
+        );
+        manager
+    }
+
+    #[test]
+    fn get_full_path__walks_parents_to_root_and_ignores_unknown_inodes() {
+        let manager = manager_with_paths();
+        assert_eq!(manager.get_full_path(ROOT_INO), "");
+        assert_eq!(manager.get_full_path(METADATA_INO), "metadata");
+        assert_eq!(manager.get_full_path(DATA_INO), "data");
+        assert_eq!(manager.get_full_path(STATS_INO), ".stats");
+        assert_eq!(manager.get_full_path(100), "metadata/library");
+        assert_eq!(
+            manager.get_full_path(102),
+            "metadata/library/sub/seed.torrent"
+        );
+        assert_eq!(manager.get_full_path(103), "data/orphan");
+        assert_eq!(manager.get_full_path(999), "");
+    }
+
+    #[test]
+    fn is_metadata_child__accepts_only_the_metadata_subtree() {
+        let manager = manager_with_paths();
+        assert!(manager.is_metadata_child(METADATA_INO));
+        assert!(manager.is_metadata_child(100));
+        assert!(manager.is_metadata_child(101));
+        assert!(manager.is_metadata_child(102));
+        assert!(!manager.is_metadata_child(ROOT_INO));
+        assert!(!manager.is_metadata_child(DATA_INO));
+        assert!(!manager.is_metadata_child(103));
+        assert!(!manager.is_metadata_child(999));
+    }
+
+    #[test]
+    fn find_child_by_name__returns_live_children_only() {
+        let mut manager = manager_with_paths();
+        assert_eq!(
+            manager.find_child_by_name(ROOT_INO, "metadata"),
+            Some(METADATA_INO)
+        );
+        assert_eq!(manager.find_child_by_name(ROOT_INO, "data"), Some(DATA_INO));
+        assert_eq!(manager.find_child_by_name(100, "sub"), Some(101));
+        assert_eq!(manager.find_child_by_name(101, "seed.torrent"), Some(102));
+        assert_eq!(manager.find_child_by_name(101, "missing"), None);
+        assert_eq!(manager.find_child_by_name(DATA_INO, "library"), None);
+
+        if let Some(InodeData::File { unlinked, .. }) = manager.inodes.get_mut(&102) {
+            *unlinked = true;
+        }
+        assert_eq!(
+            manager.find_child_by_name(101, "seed.torrent"),
+            None,
+            "an unlinked file must no longer be reachable by name"
+        );
+    }
+
+    #[test]
+    fn find_ino_by_full_path__resolves_nested_paths_and_rejects_unknown_ones() {
+        let manager = manager_with_paths();
+        assert_eq!(
+            manager.find_ino_by_full_path("metadata"),
+            Some(METADATA_INO)
+        );
+        assert_eq!(manager.find_ino_by_full_path("data"), Some(DATA_INO));
+        assert_eq!(manager.find_ino_by_full_path("metadata/library"), Some(100));
+        assert_eq!(
+            manager.find_ino_by_full_path("metadata/library/sub"),
+            Some(101)
+        );
+        assert_eq!(
+            manager.find_ino_by_full_path("metadata/library/sub/seed.torrent"),
+            Some(102)
+        );
+        assert_eq!(manager.find_ino_by_full_path("metadata/missing"), None);
+        assert_eq!(manager.find_ino_by_full_path(""), Some(ROOT_INO));
+    }
+
+    #[test]
+    fn extract_source_path__strips_the_metadata_prefix_only() {
+        let manager = manager_with_paths();
+        assert_eq!(manager.extract_source_path(METADATA_INO), "");
+        assert_eq!(manager.extract_source_path(100), "library");
+        assert_eq!(manager.extract_source_path(101), "library/sub");
+        assert_eq!(manager.extract_source_path(102), "library/sub/seed.torrent");
+        assert_eq!(manager.extract_source_path(DATA_INO), "data");
+        assert_eq!(manager.extract_source_path(103), "data/orphan");
+        assert_eq!(manager.extract_source_path(999), "");
+    }
+
+    fn db_torrent(id: i64, source_path: &str, name: &str, filename: &str) -> db::Torrent {
+        db::Torrent {
+            id,
+            torrent_id: id,
+            source_path: source_path.to_string(),
+            name: name.to_string(),
+            filename: filename.to_string(),
+            total_size: 0,
+            info_hash: String::new(),
+            file_count: 0,
+            status: db::TorrentStatus::Pending,
+            torrent_data: Some(vec![b'd', b'e']),
+            resume_data: None,
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn restore_metadata_inodes__links_directories_by_depth_and_attaches_torrents() {
+        let mut manager = InodeManager::new(Duration::from_secs(0));
+        let dirs = vec![
+            (11, Some(10), "sub".to_string(), "lib/sub".to_string()),
+            (12, Some(999), "orphan".to_string(), "orphan".to_string()),
+            (10, None, "lib".to_string(), "lib".to_string()),
+        ];
+        let torrents = vec![
+            db_torrent(1, "lib/sub", "seed", "seed"),
+            db_torrent(2, "", "plain.torrent", ""),
+            db_torrent(3, "nowhere", "lost", "lost.torrent"),
+        ];
+        manager.restore_metadata_inodes(dirs, torrents);
+
+        let lib = manager
+            .find_child_by_name(METADATA_INO, "lib")
+            .expect("depth-sorted parent must attach to metadata");
+        let sub = manager
+            .find_child_by_name(lib, "sub")
+            .expect("nested directory must attach to its parent, even when listed first");
+        let orphan = manager
+            .find_child_by_name(METADATA_INO, "orphan")
+            .expect("unknown parent id must fall back to metadata");
+        assert_eq!(manager.get_full_path(orphan), "metadata/orphan");
+
+        let nested = manager
+            .find_child_by_name(sub, "seed.torrent")
+            .expect("torrent must resolve its source directory and gain a .torrent suffix");
+        match manager.inodes.get(&nested).unwrap() {
+            InodeData::File { data, unlinked, .. } => {
+                assert_eq!(data, &vec![b'd', b'e']);
+                assert!(!unlinked);
+            }
+            other => panic!("expected file inode, got {other:?}"),
+        }
+        assert_eq!(
+            manager.find_child_by_name(METADATA_INO, "plain.torrent"),
+            Some(
+                manager
+                    .find_ino_by_full_path("metadata/plain.torrent")
+                    .expect("name suffix must be kept when filename is empty")
+            )
+        );
+        assert_eq!(
+            manager.find_child_by_name(METADATA_INO, "lost.torrent"),
+            Some(
+                manager
+                    .find_ino_by_full_path("metadata/lost.torrent")
+                    .expect("unresolved source dir must fall back to metadata")
+            )
+        );
+    }
+
+    #[test]
+    fn attr_helpers__set_directory_and_file_modes() {
+        let manager = InodeManager::new(Duration::from_secs(0));
+        let writable = manager.attr_for_dir(100, true);
+        assert_eq!(writable.ino, 100);
+        assert_eq!(writable.kind, FileKind::Directory);
+        assert_eq!(writable.perm, 0o755);
+        assert_eq!(writable.nlink, 2);
+
+        let read_only = manager.attr_for_dir(100, false);
+        assert_eq!(read_only.perm, 0o555);
+
+        let file = manager.attr_for_file(101, 4096);
+        assert_eq!(file.ino, 101);
+        assert_eq!(file.size, 4096);
+        assert_eq!(file.kind, FileKind::RegularFile);
+        assert_eq!(file.perm, 0o444);
+        assert_eq!(file.nlink, 1);
+    }
+
+    #[test]
+    fn open_handle_count__counts_only_handles_for_the_inode() {
+        let mut manager = manager_with_paths();
+        assert_eq!(manager.open_handle_count(102), 0);
+        manager.open_files.insert(1, 102);
+        manager.open_files.insert(2, 102);
+        manager.open_files.insert(3, 100);
+        assert_eq!(manager.open_handle_count(102), 2);
+        assert_eq!(manager.open_handle_count(100), 1);
+        assert_eq!(manager.open_handle_count(ROOT_INO), 0);
+    }
+
+    #[test]
+    fn unlink_file__destroys_unreferenced_files_and_marks_open_ones_unlinked() {
+        let mut manager = manager_with_paths();
+        manager.inodes.insert(
+            200,
+            InodeData::File {
+                parent: METADATA_INO,
+                name: "closed.torrent".to_string(),
+                data: Vec::new(),
+                unlinked: false,
+            },
+        );
+        manager.open_files.insert(7, 102);
+        manager.begin_write_round(102, 7);
+
+        assert!(manager.unlink_file(200));
+        assert!(!manager.inodes.contains_key(&200));
+        assert!(!manager.is_unlinked_file(200));
+
+        assert!(!manager.unlink_file(102));
+        assert!(manager.is_unlinked_file(102));
+        assert_eq!(manager.find_child_by_name(101, "seed.torrent"), None);
+        assert_eq!(
+            manager.write_round_owner(102),
+            None,
+            "unlinking must end the inode's unsettled write round"
+        );
+        assert!(
+            !manager.unlink_file(102),
+            "an already unlinked file must not report a second destruction"
+        );
+
+        manager.open_files.remove(&7);
+        assert!(
+            !manager.unlink_file(102),
+            "a second unlink must not claim to destroy the inode again"
+        );
+        assert!(manager.is_unlinked_file(102));
+    }
+
+    #[test]
+    fn write_round__moves_ownership_between_handles_until_ended() {
+        let mut manager = InodeManager::new(Duration::from_secs(0));
+        assert_eq!(manager.write_round_owner(50), None);
+        assert!(!manager.owns_write_round(50, 1));
+
+        let first = manager.begin_write_round(50, 1);
+        assert_eq!(first.owner, 1);
+        assert_eq!(manager.write_round_owner(50), Some(1));
+        assert!(manager.owns_write_round(50, 1));
+        assert!(!manager.owns_write_round(50, 2));
+
+        let second = manager.begin_write_round(50, 2);
+        assert!(second.round > first.round);
+        assert!(manager.owns_write_round(50, 2));
+        assert!(!manager.owns_write_round(50, 1));
+
+        manager.end_write_round(50);
+        assert_eq!(manager.write_round_owner(50), None);
+        assert!(!manager.owns_write_round(50, 2));
+    }
 }
