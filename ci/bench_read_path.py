@@ -21,15 +21,27 @@ After the read phases the driver also measures the engine work this change
 leaves untouched: `.stats`-driven snapshot publishing while watched (1 s
 snapshot tick) and the 200 ms parked-read polling loop while one read waits
 for a swarm that never arrives.
+
+The concurrent phases run before the parked read: several client processes
+issue `pread(2)` at the same time in four shapes (different files, different
+ranges of one file, offsets inside one piece, chunk reads straddling piece
+boundaries) and report throughput, P99 latency, the dispatch thread's CPU
+share and its sampled wait channel. FUSE dispatch is single-threaded
+(C-11.5), so the dispatch thread's `futex` samples are the only lock wait
+this harness can observe; the cache mutex wait itself is measured in-process
+by `tests/read_path_microbench.rs` because `.stats`' Lock wait line is a
+frozen reserved field (C-6.2.6).
 """
 
 import argparse
+import json
 import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -199,6 +211,115 @@ def stop_process_tree(pid, timeout_secs=5.0):
             pass
 
 
+def find_fuse_dispatch_tid(pid):
+    """Return the fuser session thread id, or None when it cannot be identified."""
+    task_dir = f"/proc/{pid}/task"
+    try:
+        tids = os.listdir(task_dir)
+    except OSError:
+        return None
+    for tid in tids:
+        try:
+            comm = read_text(f"{task_dir}/{tid}/comm").strip()
+            wchan = read_text(f"{task_dir}/{tid}/wchan").strip()
+        except OSError:
+            continue
+        if comm == "torrentfs" and "fuse" in wchan:
+            return int(tid)
+    return None
+
+
+def thread_cpu_and_switches(pid, tid):
+    """(runtime ns, voluntary context switches) of one thread."""
+    runtime_ns = int(read_text(f"/proc/{pid}/task/{tid}/schedstat").split()[0])
+    status = read_text(f"/proc/{pid}/task/{tid}/status")
+    match = re.search(r"voluntary_ctxt_switches:\s+(\d+)", status)
+    switches = int(match.group(1)) if match else 0
+    return runtime_ns, switches
+
+
+def parse_wchan_counts(text):
+    counts = {}
+    for token in text.strip().split(","):
+        if not token:
+            continue
+        name, _, count = token.partition("=")
+        counts[name] = counts.get(name, 0) + int(count)
+    return counts
+
+
+def classify_wchan(name):
+    if name == "0":
+        return "running"
+    if "futex" in name:
+        return "futex"
+    if "fuse" in name:
+        return "fuse_wait"
+    return "other"
+
+
+CONCURRENT_WORKER = r'''
+import json
+import os
+import sys
+import time
+
+path = sys.argv[1]
+offsets = [int(token) for token in sys.argv[2].split(",")]
+read_size = int(sys.argv[3])
+start_ns = int(sys.argv[4])
+end_ns = int(sys.argv[5])
+expected = sys.argv[6]
+out_path = sys.argv[7]
+
+expected_blob = expected.encode("ascii") * read_size if expected else None
+fd = os.open(path, os.O_RDONLY)
+while time.monotonic_ns() < start_ns:
+    time.sleep(0.0005)
+lat_ns = []
+ops = 0
+index = 0
+first_error = ""
+while time.monotonic_ns() < end_ns:
+    offset = offsets[index % len(offsets)]
+    tick = time.perf_counter_ns()
+    data = os.pread(fd, read_size, offset)
+    lat_ns.append(time.perf_counter_ns() - tick)
+    ops += 1
+    if not first_error:
+        if len(data) != read_size:
+            first_error = f"short read {len(data)}/{read_size} at offset {offset}"
+        elif expected_blob is not None and data != expected_blob:
+            first_error = f"content mismatch at offset {offset}"
+    index += 1
+os.close(fd)
+with open(out_path, "w", encoding="utf-8") as handle:
+    json.dump({"ops": ops, "bytes": ops * read_size, "lat_ns": lat_ns,
+               "first_error": first_error}, handle)
+'''
+
+
+WCHAN_SAMPLER = r'''
+import sys
+import time
+
+pid = sys.argv[1]
+tid = sys.argv[2]
+end_ns = int(sys.argv[3])
+path = f"/proc/{pid}/task/{tid}/wchan"
+counts = {}
+while time.monotonic_ns() < end_ns:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            wchan = handle.read().strip() or "0"
+    except OSError:
+        break
+    counts[wchan] = counts.get(wchan, 0) + 1
+    time.sleep(0.0005)
+print(",".join(f"{name}={count}" for name, count in sorted(counts.items())))
+'''
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mount", required=True)
@@ -221,6 +342,9 @@ def main():
     parser.add_argument(
         "--spare-relative-file", default="data/movie.torrent/movie/file_A"
     )
+    parser.add_argument("--concurrent-threads", type=int, default=4)
+    parser.add_argument("--concurrent-secs", type=float, default=1.5)
+    parser.add_argument("--piece-length", type=int, default=262144)
     parser.add_argument("--out-dir", default=None)
     args = parser.parse_args()
 
@@ -567,6 +691,253 @@ def main():
     require(watch_engine_ms > 0.0,
             "snapshot_watch: engine thread recorded no CPU, so no snapshot "
             "publish was exercised")
+
+    # Concurrent phases: several client processes issue pread(2) at the same
+    # time. FUSE dispatch is single-threaded (C-11.5), so client concurrency
+    # queues at the dispatch thread; its CPU share and sampled wait channel
+    # show whether the cache mutex or anything else stalls it.
+    if args.seeder_pid and args.spare_torrent:
+        movie_torrent_name = os.path.basename(args.spare_torrent)
+        movie_dir = os.path.dirname(
+            os.path.join(args.mount, args.spare_relative_file)
+        )
+        movie_files = [
+            (os.path.join(movie_dir, "file_A"), "a"),
+            (os.path.join(movie_dir, "file_B"), "b"),
+            (os.path.join(movie_dir, "subdir", "file_C"), "c"),
+        ]
+        shutil.copyfile(
+            args.spare_torrent,
+            os.path.join(args.mount, "metadata", movie_torrent_name),
+        )
+        wait_deadline = time.monotonic() + 15.0
+        while time.monotonic() < wait_deadline:
+            if all(os.path.isfile(path) for path, _ in movie_files):
+                break
+            time.sleep(0.05)
+        require(all(os.path.isfile(path) for path, _ in movie_files),
+                f"concurrent: movie data files did not appear under {movie_dir}")
+        # Warm every piece of the movie files so the timed windows measure
+        # cached reads instead of the first swarm download.
+        for path, _ in movie_files:
+            with open(path, "rb") as handle:
+                while handle.read(args.chunk):
+                    pass
+
+        concurrent_scratch = tempfile.mkdtemp(
+            prefix="torrentfs-bench-concurrent-"
+        )
+
+        def run_concurrent_phase(phase, workers):
+            start_ns = time.monotonic_ns() + 300_000_000
+            end_ns = start_ns + int(args.concurrent_secs * 1e9)
+            procs = []
+            result_paths = []
+            for index, (path, offsets, read_size, expected) in enumerate(workers):
+                require(len(offsets) > 0,
+                        f"{phase}: worker {index} has no offsets")
+                result_path = os.path.join(
+                    concurrent_scratch, f"{phase}-{index}.json"
+                )
+                result_paths.append(result_path)
+                procs.append(
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            CONCURRENT_WORKER,
+                            path,
+                            ",".join(str(offset) for offset in offsets),
+                            str(read_size),
+                            str(start_ns),
+                            str(end_ns),
+                            expected,
+                            result_path,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                )
+            while time.monotonic_ns() < start_ns - 5_000_000:
+                time.sleep(0.0005)
+            before = sample_counters()
+            dispatch_tid = find_fuse_dispatch_tid(args.daemon_pid)
+            dispatch_before = (
+                thread_cpu_and_switches(args.daemon_pid, dispatch_tid)
+                if dispatch_tid is not None
+                else None
+            )
+            sampler = (
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        WCHAN_SAMPLER,
+                        str(args.daemon_pid),
+                        str(dispatch_tid),
+                        str(end_ns),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                if dispatch_tid is not None
+                else None
+            )
+            worker_errors = []
+            for proc in procs:
+                _, stderr = proc.communicate()
+                if proc.returncode != 0:
+                    worker_errors.append(
+                        stderr.decode("utf-8", "replace").strip()
+                        or f"worker exit {proc.returncode}"
+                    )
+            require(not worker_errors,
+                    f"{phase}: worker failed: {'; '.join(worker_errors)}")
+            sampler_output = ""
+            if sampler is not None:
+                sampler_output, _ = sampler.communicate()
+            after = sample_counters()
+            dispatch_after = (
+                thread_cpu_and_switches(args.daemon_pid, dispatch_tid)
+                if dispatch_tid is not None
+                else None
+            )
+            lat_ns = []
+            total_ops = 0
+            total_bytes = 0
+            for index, result_path in enumerate(result_paths):
+                with open(result_path, "r", encoding="utf-8") as handle:
+                    result = json.load(handle)
+                require(not result["first_error"],
+                        f"{phase}: worker {index}: {result['first_error']}")
+                total_ops += result["ops"]
+                total_bytes += result["bytes"]
+                lat_ns.extend(result["lat_ns"])
+            require(total_ops > 0, f"{phase}: no reads completed")
+            elapsed_s = args.concurrent_secs
+            emit(phase, {
+                "threads": len(workers),
+                "secs": round(elapsed_s, 2),
+                "ops": total_ops,
+                "ops_per_s": round(total_ops / elapsed_s, 1),
+                "mib_per_s": round(total_bytes / (1024 * 1024) / elapsed_s, 1),
+            })
+            emit(phase, latency_metrics(lat_ns))
+            if dispatch_before is not None and dispatch_after is not None:
+                dispatch_ms = (dispatch_after[0] - dispatch_before[0]) / 1e6
+                emit(phase, {
+                    "dispatch_cpu_ms": round(dispatch_ms, 1),
+                    "dispatch_cpu_pct_of_core": round(
+                        dispatch_ms / (elapsed_s * 1000.0) * 100.0, 1
+                    ),
+                    "dispatch_voluntary_switches": (
+                        dispatch_after[1] - dispatch_before[1]
+                    ),
+                })
+            if sampler_output:
+                grouped = {}
+                for name, count in parse_wchan_counts(sampler_output).items():
+                    key = classify_wchan(name)
+                    grouped[key] = grouped.get(key, 0) + count
+                samples = sum(grouped.values())
+                if samples:
+                    emit(phase, {
+                        "dispatch_samples": samples,
+                        "dispatch_running_pct": round(
+                            grouped.get("running", 0) / samples * 100.0, 1
+                        ),
+                        "dispatch_futex_wait_pct": round(
+                            grouped.get("futex", 0) / samples * 100.0, 1
+                        ),
+                        "dispatch_fuse_wait_pct": round(
+                            grouped.get("fuse_wait", 0) / samples * 100.0, 1
+                        ),
+                    })
+            delta = finish_phase(phase, before)
+            expect(delta, phase, l2_misses=0, deferred=0)
+            # Each FUSE READ may be split into max_read-sized chunks, so a
+            # single pread can produce more than one L1 lookup; the counters
+            # must still account for every L1 miss down to L2 and L3.
+            l1_misses = delta.get("l1_misses", 0)
+            l1_events = delta.get("l1_hits", 0) + l1_misses
+            require(l1_events >= total_ops,
+                    f"{phase}: {l1_events} L1 events for {total_ops} reads")
+            require(
+                delta.get("l3_hits", 0) + delta.get("l3_misses", 0) == l1_misses,
+                f"{phase}: metadata cache events do not match {l1_misses} L1 misses",
+            )
+            require(
+                delta.get("l2_hits", 0) == l1_misses,
+                f"{phase}: {delta.get('l2_hits', 0)} L2 hits for {l1_misses} L1 misses",
+            )
+            emit(phase, {
+                "l1_hit_rate": round(delta.get("l1_hits", 0) / l1_events, 3)
+            })
+
+        threads = args.concurrent_threads
+        piece_length = args.piece_length
+        small = args.small
+        chunk = args.chunk
+        data_size = size
+        file_paths = [data_path] + [path for path, _ in movie_files]
+        file_expected = ["a"] + [expected for _, expected in movie_files]
+
+        # 1. Different files: one worker per file, all inside the same window.
+        distinct_files_workers = []
+        for index in range(min(threads, len(file_paths))):
+            file_size = os.path.getsize(file_paths[index])
+            offsets = [
+                (k * 16) % (file_size - small) for k in range(0, 1000)
+            ]
+            distinct_files_workers.append(
+                (file_paths[index], offsets, small, file_expected[index])
+            )
+        run_concurrent_phase("concurrent_distinct_files",
+                             distinct_files_workers)
+
+        # 2. Different ranges: each worker owns one quarter of the file.
+        quarter = data_size // threads
+        distinct_ranges_workers = []
+        for index in range(threads):
+            base = index * quarter
+            offsets = [base + k * 16 for k in range(0, 1000)]
+            distinct_ranges_workers.append((data_path, offsets, small, "a"))
+        run_concurrent_phase("concurrent_distinct_ranges",
+                             distinct_ranges_workers)
+
+        # 3. Same piece: every worker reads a different offset inside one piece.
+        piece_index = 128
+        piece_start = piece_index * piece_length
+        same_piece_workers = []
+        for index in range(threads):
+            base = piece_start + index * 1000 * 16
+            offsets = [base + k * 16 for k in range(0, 1000)]
+            same_piece_workers.append((data_path, offsets, small, "a"))
+        run_concurrent_phase("concurrent_same_piece", same_piece_workers)
+
+        # 4. Cross piece: each chunk read straddles a piece boundary.
+        cross_piece_workers = []
+        for index in range(threads):
+            offsets = [
+                boundary * piece_length - chunk // 2
+                for boundary in range(1 + index, 256, threads)
+            ]
+            cross_piece_workers.append((data_path, offsets, chunk, "a"))
+        run_concurrent_phase("concurrent_cross_piece", cross_piece_workers)
+
+        # Restore the cold state pending_poll expects: drop the movie torrent
+        # so its pieces cache and data inodes are purged, then let the parked
+        # read re-ingest it as an L2 miss.
+        os.unlink(os.path.join(args.mount, "metadata", movie_torrent_name))
+        wait_deadline = time.monotonic() + 15.0
+        while time.monotonic() < wait_deadline:
+            if not os.path.exists(movie_files[0][0]):
+                break
+            time.sleep(0.05)
+        require(not os.path.exists(movie_files[0][0]),
+                "concurrent: movie data files were not removed after unlink")
+        shutil.rmtree(concurrent_scratch, ignore_errors=True)
 
     # Parked-read polling: stop the swarm, ingest a second (uncached) torrent
     # and start one real read on it. The engine wakes every 200 ms

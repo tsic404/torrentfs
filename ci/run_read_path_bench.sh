@@ -3,13 +3,13 @@
 #
 # Starts the self-seed swarm (local tracker + seeder, 127.0.0.1 only) and one
 # torrentfs daemon, ingests the single-file torrent, then drives
-# `ci/bench_read_path.py` against the mount. Everything runs sequentially in
-# one process tree, so one invocation produces one build's full result set;
-# compare two builds by running it once per binary:
+# `ci/bench_read_path.py` against the mount. One invocation produces one
+# build's full result set; compare two builds by running it once per binary:
 #
 #   cold read (swarm) → L1 hot read → L2 hot read (4 KiB + sustained +
 #   sequential) → `.stats` render → idle daemon CPU → watched `.stats`
-#   snapshot tick → parked-read poll loop CPU
+#   snapshot tick → concurrent reads (4 client processes: different files,
+#   different ranges, one piece, piece boundary) → parked-read poll loop CPU
 #
 # Usage: ci/run_read_path_bench.sh [--binary PATH] [--payload-mib N]
 #                                  [--keep] [--label NAME]
