@@ -188,6 +188,22 @@ impl DownloadService {
         PieceStore::pieces_on_disk(&cache, info, file_index, offset, size)
     }
 
+    /// Serve a range from the L2 disk piece cache on the caller's thread.
+    ///
+    /// This is the C-4.1.2 precheck plus synchronous cache read: it consults
+    /// only the cache and the piece files, never the engine or the network.
+    /// `Miss` means the caller must take the deferred download path.
+    pub fn read_cached_range(
+        &self,
+        info: &TorrentInfo,
+        file_index: i32,
+        offset: u64,
+        size: u32,
+    ) -> TorrentResult<crate::infrastructure::download::CachedRangeRead> {
+        let store = PieceStore::new(self.cache_manager.clone());
+        store.read_cached_range(info, file_index, offset, size)
+    }
+
     /// Blocking read of a file range, driving the piece download if needed.
     ///
     /// The download happens on the engine thread (which owns the session and

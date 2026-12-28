@@ -4,6 +4,7 @@
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::ptr;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::{error_from_c, TorrentError, TorrentResult};
 
@@ -16,6 +17,38 @@ pub struct TorrentInfo {
     /// AFTER `inner`.
     #[allow(dead_code)]
     _data: Vec<u8>,
+    /// Cached geometry derived from the FFI handle once. The FUSE read path
+    /// needs the info-hash, piece geometry and file offsets on every read;
+    /// `files()` allocates a fresh Vec plus strings per FFI call, so deriving
+    /// them per read dominated the L2 precheck. `OnceLock` is lock-free after
+    /// the first fill.
+    layout: OnceLock<Arc<TorrentLayout>>,
+}
+
+/// Immutable per-torrent geometry used by the read path.
+pub(crate) struct TorrentLayout {
+    pub(crate) info_hash_hex: String,
+    pub(crate) piece_length: u64,
+    pub(crate) num_pieces: i32,
+    pub(crate) total_size: u64,
+    /// `file_offsets[i]` is the concatenated-torrent byte offset where file
+    /// `i` starts; the final entry is the total byte length.
+    pub(crate) file_offsets: Vec<u64>,
+}
+
+impl TorrentLayout {
+    /// Byte range `(start, end)` of `file_index`, or `None` when the index
+    /// has no file entry (empty files still have a zero-length range).
+    pub(crate) fn file_range(&self, file_index: i32) -> Option<(u64, u64)> {
+        let index = usize::try_from(file_index).ok()?;
+        let start = *self.file_offsets.get(index)?;
+        let end = *self.file_offsets.get(index + 1)?;
+        Some((start, end))
+    }
+
+    pub(crate) fn file_count(&self) -> usize {
+        self.file_offsets.len().saturating_sub(1)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +125,7 @@ impl TorrentInfo {
             Ok(TorrentInfo {
                 inner,
                 _data: Vec::new(),
+                layout: OnceLock::new(),
             })
         }
     }
@@ -119,7 +153,11 @@ impl TorrentInfo {
         } else {
             // Keep `data` alive: the C++ bdecode / torrent_info only
             // references the buffer, so the Vec must outlive `inner`.
-            Ok(TorrentInfo { inner, _data: data })
+            Ok(TorrentInfo {
+                inner,
+                _data: data,
+                layout: OnceLock::new(),
+            })
         }
     }
 
@@ -262,6 +300,41 @@ impl TorrentInfo {
         } else {
             Ok(hash)
         }
+    }
+
+    /// Cached read-path geometry, built from the FFI handle on first use.
+    ///
+    /// Two threads racing on the first call may each build a copy; one wins
+    /// the `set` and the other's copy is dropped, which is harmless because
+    /// the value is immutable.
+    pub(crate) fn layout(&self) -> TorrentResult<Arc<TorrentLayout>> {
+        if let Some(layout) = self.layout.get() {
+            return Ok(layout.clone());
+        }
+        let layout = Arc::new(self.build_layout()?);
+        let _ = self.layout.set(layout.clone());
+        Ok(self.layout.get().cloned().unwrap_or(layout))
+    }
+
+    fn build_layout(&self) -> TorrentResult<TorrentLayout> {
+        let info_hash = self.info_hash()?;
+        let files = self.files()?;
+        let mut file_offsets = Vec::with_capacity(files.len() + 1);
+        file_offsets.push(0u64);
+        let mut offset = 0u64;
+        for file in &files {
+            offset = offset.checked_add(file.size).ok_or_else(|| {
+                TorrentError::InvalidFile("torrent file sizes overflow".to_string())
+            })?;
+            file_offsets.push(offset);
+        }
+        Ok(TorrentLayout {
+            info_hash_hex: hex::encode(info_hash),
+            piece_length: self.piece_length() as u64,
+            num_pieces: self.num_pieces() as i32,
+            total_size: self.total_size(),
+            file_offsets,
+        })
     }
 
     /// The expected SHA-1 hash of the piece at `piece_index`.

@@ -2613,17 +2613,16 @@ impl EngineState {
                     piece_info.file_offset
                 ))
             })?;
-            let files = info.files().map_err(|error| {
+            let layout = info.layout().map_err(|error| {
                 TorrentError::InvalidFile(format!("torrent file table unavailable: {error}"))
             })?;
-            let file_size = usize::try_from(file_index)
-                .ok()
-                .and_then(|index| files.get(index))
-                .map(|file| file.size)
+            let file_size = layout
+                .file_range(file_index)
+                .map(|(start, end)| end - start)
                 .ok_or_else(|| {
                     TorrentError::InvalidFile(format!(
                         "file index {file_index} is outside the torrent's {} file(s)",
-                        files.len()
+                        layout.file_count()
                     ))
                 })?;
             (

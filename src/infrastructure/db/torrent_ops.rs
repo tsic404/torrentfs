@@ -526,6 +526,19 @@ impl Database {
         Ok(torrents)
     }
 
+    /// Count distinct content info hashes across all source entries.
+    ///
+    /// Same row set as `get_all_torrents()` deduplicated by `info_hash`,
+    /// without materializing the per-row metadata blobs.
+    pub fn count_unique_info_hashes(&self) -> Result<i64, DbError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT t.info_hash) FROM torrent_sources s JOIN torrents t ON t.id = s.torrent_id",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
     #[allow(dead_code)]
     pub fn get_torrents_by_status(&self, status: &TorrentStatus) -> Result<Vec<Torrent>, DbError> {
         let sql = format!("{TORRENT_SELECT} WHERE t.status = ? ORDER BY s.id");

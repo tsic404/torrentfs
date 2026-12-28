@@ -25,6 +25,7 @@ use crate::cache::CacheManager;
 use crate::config::TorrentfsConfig;
 use crate::db::{Database, MoveOverwriteResult};
 use crate::domain::fs_error::{FsError, FsResult};
+use crate::infrastructure::download::CachedRangeRead;
 use crate::infrastructure::metrics::Metrics;
 use crate::metadata::TorrentInfo;
 use crate::services::download::DownloadService;
@@ -40,7 +41,7 @@ use super::inodes::{
 #[cfg(test)]
 use super::inodes::{DATA_FILE_INO_BASE, SOURCE_PATH_DIR_INO_BASE};
 use super::lookup::{DataResolver, PendingIndexCache};
-use super::stats::{generate_directory_stats, generate_global_stats, generate_torrent_stats};
+use super::stats::{generate_directory_stats, generate_global_stats};
 
 /// maximum number of entries in the L1 range cache.  Each entry
 /// caches a `(offset, size)` slice read from a torrent file.  When the
@@ -65,6 +66,7 @@ type CancelledRead = (i64, Option<i64>);
 /// as EOF would make the kernel (and `dd`) see a clean end-of-file and the
 /// user never learn the download failed. `read` guarantees `size > 0`
 /// whenever data is expected.
+#[cfg(test)]
 fn guard_empty_read(data: &[u8], size: u32) -> Result<(), FsError> {
     if data.is_empty() && size > 0 {
         Err(FsError::NoPeers(format!(
@@ -3231,78 +3233,67 @@ impl FsService {
             // content.
             let info = self.get_or_parse_torrent_info(&identity)?;
 
-            // Fast pre-check: are all needed pieces already on disk?
-            match ds.pieces_on_disk(&info, file_index, offset, size) {
-                Ok(true) => {
+            // L2 (disk piece cache) precheck and read on this dispatch
+            // thread (C-4.1.2): a complete cache hit is served straight from
+            // the piece files, without an engine round-trip or network.
+            match ds.read_cached_range(&info, file_index, offset, size) {
+                Ok(CachedRangeRead::Ready(data)) => {
                     self.metrics.l2_hit();
-                    match ds.read_file_range(info.clone(), file_index, offset, size) {
-                        Ok(data) => {
-                            // `pieces_on_disk` said on-disk but `read_file_range`
-                            // returned empty: defer to the download engine. Both
-                            // sub-scenarios converge on ENODATA in the deferred
-                            // worker — no seeder waits the 30s window then
-                            // surfaces `NoPeers` (`resolve_error`), while a
-                            // file_offset mismatch returns `Ok(Vec::new())`
-                            // immediately (`resolve_or_enodata`), no 30s wait.
-                            if guard_empty_read(&data, size).is_err() {
-                                warn!(
-                                    "Sync read returned 0 bytes for non-zero \
-                                     size (torrent_id={}, file_id={}, size={}); \
-                                     deferring to download path",
-                                    torrent_id, file_id, size
-                                );
-                                self.metrics.deferred_read();
-                                return Ok(ReadOutcome::Pending {
-                                    info: info.clone(),
-                                    file_index,
-                                    offset,
-                                    size,
-                                    info_hash: info_hash.to_string(),
-                                    torrent_id,
-                                });
+                    // populate the L1 range cache so a
+                    // repeated read of this exact range is served
+                    // from RAM, bypassing L2 disk + metadata fsync.
+                    // Bounded: when the cache is full, clear all
+                    // entries before inserting (review issue 2) —
+                    // coarse but bounded, the L1 cache is a hot-zone
+                    // optimization and clearing it only causes a few
+                    // L2 disk re-reads.
+                    if !data.is_empty() {
+                        if let Ok(mut cache) = self.torrent_data_cache.lock() {
+                            if cache.len() >= MAX_L1_ENTRIES {
+                                cache.clear();
                             }
-                            // populate the L1 range cache so a
-                            // repeated read of this exact range is served
-                            // from RAM, bypassing L2 disk + metadata fsync.
-                            // Bounded: when the cache is full, clear all
-                            // entries before inserting (review issue 2) —
-                            // coarse but bounded, the L1 cache is a hot-zone
-                            // optimization and clearing it only causes a few
-                            // L2 disk re-reads.
-                            if !data.is_empty() {
-                                if let Ok(mut cache) = self.torrent_data_cache.lock() {
-                                    if cache.len() >= MAX_L1_ENTRIES {
-                                        cache.clear();
-                                    }
-                                    cache.insert(cache_key.clone(), data.clone());
-                                }
-                            }
-                            // `info!` here printed ~2 lines per 128 KiB chunk, so a
-                            // single `cat`/`cp` of a large seed produced hundreds of
-                            // thousands of identical lines.  Read activity is observable
-                            // in `.stats` (per-layer read counts: Cache L1/L2/L3 hits,
-                            // deferred reads); byte totals are not tracked — per-chunk
-                            // detail stays at DEBUG.
-                            debug!(
-                                "Read {} bytes from torrent file (torrent_id={}, file_id={}, cache=L2)",
-                                data.len(),
-                                torrent_id,
-                                file_id
-                            );
-                            Ok(ReadOutcome::Ready(data))
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to read from torrent file (torrent_id={}, file_id={}): {}. \
-                                 The torrent may have no active peers/seeds. \
-                                 Check tracker health with `cat .stats`.",
-                                torrent_id, file_id, e
-                            );
-                            Err(e.into())
+                            cache.insert(cache_key.clone(), data.clone());
                         }
                     }
+                    // `info!` here printed ~2 lines per 128 KiB chunk, so a
+                    // single `cat`/`cp` of a large seed produced hundreds of
+                    // thousands of identical lines.  Read activity is observable
+                    // in `.stats` (per-layer read counts: Cache L1/L2/L3 hits,
+                    // deferred reads); byte totals are not tracked — per-chunk
+                    // detail stays at DEBUG.
+                    debug!(
+                        "Read {} bytes from torrent file (torrent_id={}, file_id={}, cache=L2)",
+                        data.len(),
+                        torrent_id,
+                        file_id
+                    );
+                    Ok(ReadOutcome::Ready(data))
                 }
-                Ok(false) => {
+                Ok(CachedRangeRead::Empty) => {
+                    self.metrics.l2_hit();
+                    // The requested range is empty on disk: defer to the
+                    // download engine. Both sub-scenarios converge on ENODATA
+                    // in the deferred worker — no seeder waits the 30s window
+                    // then surfaces `NoPeers` (`resolve_error`), while a
+                    // file_offset mismatch returns `Ok(Vec::new())`
+                    // immediately (`resolve_or_enodata`), no 30s wait.
+                    warn!(
+                        "Sync read returned 0 bytes for non-zero \
+                         size (torrent_id={}, file_id={}, size={}); \
+                         deferring to download path",
+                        torrent_id, file_id, size
+                    );
+                    self.metrics.deferred_read();
+                    Ok(ReadOutcome::Pending {
+                        info,
+                        file_index,
+                        offset,
+                        size,
+                        info_hash: info_hash.to_string(),
+                        torrent_id,
+                    })
+                }
+                Ok(CachedRangeRead::Miss) => {
                     self.metrics.l2_miss();
                     self.metrics.deferred_read();
                     debug!(
@@ -3515,13 +3506,12 @@ impl FsService {
         let get_cm = || self.get_cache_manager();
         let session_stats = self.download_service.as_ref().map(|ds| ds.snapshot_stats());
         // report the current L1 range cache depth so `.stats`
-        // reflects the now-populated memory cache.
-        let l1_entries = self
-            .torrent_data_cache
-            .lock()
-            .map(|c| c.len() as u64)
-            .unwrap_or(0);
-        self.metrics.set_l1_entries(l1_entries);
+        // reflects the now-populated memory cache. Rendering must not block
+        // on active readers (C-6.5.1 / F6), so a contended L1 lock keeps the
+        // last published depth instead of waiting for it.
+        if let Ok(cache) = self.torrent_data_cache.try_lock() {
+            self.metrics.set_l1_entries(cache.len() as u64);
+        }
         generate_global_stats(
             self.inode_mgr.creation_time,
             &self.db,
@@ -3538,31 +3528,26 @@ impl FsService {
     }
 
     fn generate_torrent_stats_for_id(&self, torrent_id: i64) -> Vec<u8> {
-        // Extract info_hash inside a short-lived lock scope, then release
-        // before calling generate_torrent_stats() which takes its own lock.
         // The lookup stays non-blocking (C-6.5.1 / F6): the render sits on the
         // dispatch thread, so a contended state lock degrades the output
-        // instead of stalling behind an ingest transaction.
-        let info_hash = {
-            let Some(db) = self.db.as_ref() else {
-                return b"Database not available\n".to_vec();
-            };
-            let db_guard = match db.try_lock() {
-                Ok(g) => g,
-                Err(_) => return super::stats::locked_rendering(),
-            };
-            match db_guard.get_torrent_by_id(torrent_id).ok().flatten() {
-                Some(t) => t.info_hash,
+        // instead of stalling behind an ingest transaction. The fetched row is
+        // handed to the renderer directly so it is not read a second time.
+        let Some(db) = self.db.as_ref() else {
+            return b"Database not available\n".to_vec();
+        };
+        let torrent = match db.try_lock() {
+            Ok(db_guard) => match db_guard.get_torrent_by_id(torrent_id).ok().flatten() {
+                Some(t) => t,
                 None => return format!("Torrent not found (id={})\n", torrent_id).into_bytes(),
-            }
+            },
+            Err(_) => return super::stats::locked_rendering(),
         };
         let get_cm = || self.get_cache_manager();
-        generate_torrent_stats(
-            torrent_id,
-            &info_hash,
-            &self.db,
+        super::stats::generate_torrent_stats_for_row(
+            &torrent.info_hash,
+            &torrent,
             &self.download_service,
-            get_cm,
+            &get_cm,
         )
     }
 

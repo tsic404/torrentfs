@@ -223,8 +223,13 @@ else
 fi
 cd "$ROOT_DIR"
 
-echo "[selfseed] building seeder (release)…"
-"$CARGO" build --locked --release --example torrentfs-selfseed-env --quiet
+if [ -n "${TORRENTFS_SELFSEED_BIN:-}" ]; then
+    SELFSEED_BIN="$TORRENTFS_SELFSEED_BIN"
+else
+    echo "[selfseed] building seeder (release)…"
+    "$CARGO" build --locked --release --example torrentfs-selfseed-env --quiet
+    SELFSEED_BIN="$ROOT_DIR/target/release/examples/torrentfs-selfseed-env"
+fi
 
 if [ -n "$PAYLOAD_GIB" ]; then
     echo "[selfseed] generating ${PAYLOAD_GIB} GiB sparse (all-zero) payload…"
@@ -273,7 +278,7 @@ SEED_ARGS+=( \
     --mffs-name "$MFFS_NAME" \
     --mffs-torrent-out "$OUTPUT_DIR/$MFFS_NAME.torrent" \
 )
-"$ROOT_DIR/target/release/examples/torrentfs-selfseed-env" "${SEED_ARGS[@]}"
+"$SELFSEED_BIN" "${SEED_ARGS[@]}"
 
 echo ""
 echo "════════════════════════════════════════════════════════════"

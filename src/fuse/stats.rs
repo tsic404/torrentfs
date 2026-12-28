@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::cache::CacheManager;
-use crate::db::{Database, TorrentStatus};
+use crate::db::{Database, Torrent, TorrentStatus};
 use crate::infrastructure::config::DEFAULT_NO_SEEDER_READ_TIMEOUT_SECS;
 use crate::infrastructure::download::PieceStatus;
 use crate::infrastructure::download::PieceStore;
@@ -210,15 +210,7 @@ fn write_torrent_overview_counts(output: &mut String, db: &Option<Arc<Mutex<Data
                     .get_torrent_counts_by_status()
                     .unwrap_or((0, 0, 0, 0, 0));
                 let unique_info_hashes = guard
-                    .get_all_torrents()
-                    .map(|torrents| {
-                        let mut set: std::collections::HashSet<&str> =
-                            std::collections::HashSet::new();
-                        for t in &torrents {
-                            set.insert(t.info_hash.as_str());
-                        }
-                        set.len() as i64
-                    })
+                    .count_unique_info_hashes()
                     .unwrap_or(0);
                 Some((
                     total,
@@ -395,18 +387,27 @@ fn display_status(persisted: &TorrentStatus, pieces: Option<&[PieceStatus]>) -> 
 /// `[X n]` cached and accessed `n` times (`hit_count > 0`),
 /// `[N]` wanted but not cached (`!is_cached && priority > 0`),
 /// `[]` not wanted and not cached (`!is_cached && priority == 0`).
-fn piece_marker(status: &PieceStatus) -> String {
+fn write_piece_marker(out: &mut String, status: &PieceStatus) {
     if status.is_cached {
         if status.hit_count > 0 {
-            format!("[X {}]", status.hit_count)
+            use std::fmt::Write as _;
+            let _ = write!(out, "[X {}]", status.hit_count);
         } else {
-            "[x]".to_string()
+            out.push_str("[x]");
         }
     } else if status.priority > 0 {
-        format!("[{}]", status.priority)
+        use std::fmt::Write as _;
+        let _ = write!(out, "[{}]", status.priority);
     } else {
-        "[]".to_string()
+        out.push_str("[]");
     }
+}
+
+#[cfg(test)]
+fn piece_marker(status: &PieceStatus) -> String {
+    let mut out = String::new();
+    write_piece_marker(&mut out, status);
+    out
 }
 
 /// Download progress `[0.0, 1.0]` from verified, usable pieces. libtorrent's
@@ -474,7 +475,10 @@ fn has_active_reader(pieces: &[PieceStatus]) -> bool {
 /// separators and no trailing whitespace, so a strict
 /// `^(\[\]|\[x\]|\[X n\]|\[N\])+$` check over the run passes.
 fn piece_block(piece_length: u64, pieces: &[PieceStatus]) -> String {
-    let markers: String = pieces.iter().map(piece_marker).collect();
+    let mut markers = String::new();
+    for piece in pieces {
+        write_piece_marker(&mut markers, piece);
+    }
     let mut out = String::new();
     out.push_str(&format!(
         "\n-- Pieces ({} pieces, {} each) --\n  Pieces: {}\n",
@@ -671,6 +675,21 @@ pub fn generate_torrent_stats(
             return output.into_bytes();
         }
     };
+
+    generate_torrent_stats_for_row(info_hash, &t, download_service, &get_cache_manager)
+}
+
+/// Render stats for a torrent whose state row the caller already loaded.
+///
+/// The FUSE stats path resolves the row once to learn the info hash; sharing
+/// that row here avoids a second lookup that re-read the metadata blobs.
+pub(crate) fn generate_torrent_stats_for_row(
+    info_hash: &str,
+    t: &Torrent,
+    download_service: &Option<Arc<DownloadService>>,
+    get_cache_manager: &impl Fn() -> Option<Arc<Mutex<CacheManager>>>,
+) -> Vec<u8> {
+    let mut output = String::new();
 
     // Torrent title line
     output.push_str(&format!("===== torrent: {} =====\n\n", t.name));
