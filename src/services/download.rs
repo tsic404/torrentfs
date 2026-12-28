@@ -234,3 +234,212 @@ impl DownloadService {
         self.engine.shutdown_within(grace)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::download::CachedRangeRead;
+    use std::time::Duration;
+
+    const PIECE_LENGTH: usize = 16_384;
+    const FILE_LENGTH: usize = PIECE_LENGTH;
+
+    fn quiet_config() -> TorrentfsConfig {
+        let mut config = TorrentfsConfig::default_config();
+        config.dht.enabled = Some(false);
+        config.local_discovery.lsd_enabled = Some(false);
+        config.local_discovery.upnp_enabled = Some(false);
+        config.local_discovery.natpmp_enabled = Some(false);
+        config.connections.listen_interfaces = Some("127.0.0.1:0".to_string());
+        config.connections.allow_multiple_connections_per_ip = Some(true);
+        config.performance.aio_threads = Some(2);
+        config.timeouts.read_timeout_secs = Some(7);
+        config.timeouts.peer_discovery_wait_secs = Some(3);
+        config.timeouts.peer_wait_cap_secs = Some(4);
+        config.timeouts.no_seeder_read_timeout_secs = Some(2);
+        config
+    }
+
+    fn content_bytes() -> Vec<u8> {
+        (0..FILE_LENGTH)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+            .collect()
+    }
+
+    fn single_piece_torrent(content: &[u8]) -> TorrentInfo {
+        let mut hasher = sha1_smol::Sha1::new();
+        hasher.update(content);
+        let hash = hasher.digest().bytes();
+        let announce = "http://127.0.0.1:0/announce";
+        let mut torrent = Vec::new();
+        torrent.push(b'd');
+        torrent.extend_from_slice(b"8:announce");
+        torrent.extend_from_slice(announce.len().to_string().as_bytes());
+        torrent.push(b':');
+        torrent.extend_from_slice(announce.as_bytes());
+        torrent.extend_from_slice(b"4:infod");
+        torrent.extend_from_slice(b"6:lengthi");
+        torrent.extend_from_slice(content.len().to_string().as_bytes());
+        torrent.push(b'e');
+        torrent.extend_from_slice(b"4:name12:coverage.bin");
+        torrent.extend_from_slice(b"12:piece lengthi");
+        torrent.extend_from_slice(PIECE_LENGTH.to_string().as_bytes());
+        torrent.push(b'e');
+        torrent.extend_from_slice(b"6:pieces20:");
+        torrent.extend_from_slice(&hash);
+        torrent.extend_from_slice(b"ee");
+        TorrentInfo::from_bytes(torrent).expect("parse torrent")
+    }
+
+    fn assert_engine_shutdown_error<T: std::fmt::Debug>(result: TorrentResult<T>) {
+        match result {
+            Err(TorrentError::Unknown { code, message }) => {
+                assert_eq!(code, -1);
+                assert_eq!(message, "Download engine has shut down");
+            }
+            other => panic!("expected engine-shutdown error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn new_with_metrics__shares_the_injected_metrics_and_reports_config_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let service =
+            DownloadService::new_with_metrics(dir.path(), &quiet_config(), metrics.clone())
+                .expect("create download service");
+
+        assert!(
+            Arc::ptr_eq(&service.metrics(), &metrics),
+            "service must hand back the same metrics handle it was given"
+        );
+        // The configured budgets (7s read, 3s discovery capped at 4s, 2s
+        // no-seeder) must reach the engine: 7 + min(7,10) + 3 + min(7,2) + 7.
+        assert_eq!(service.no_seeder_read_timeout_secs(), 2);
+        assert_eq!(service.read_wait_budget_secs(), 26);
+
+        let stats = service.snapshot_stats();
+        assert_eq!(stats.download_rate, 0);
+        assert_eq!(stats.upload_rate, 0);
+        assert_eq!(stats.total_downloaded, 0);
+        assert_eq!(stats.total_uploaded, 0);
+        assert_eq!(stats.dht_nodes, 0);
+        assert_eq!(stats.peers_connected, 0);
+        assert_eq!(stats.half_open_connections, 0);
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn unknown_info_hash__snapshot_queries_return_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = DownloadService::new(dir.path(), &quiet_config()).expect("create service");
+        let unknown = "0000000000000000000000000000000000000000";
+
+        assert_eq!(service.try_is_private(unknown), None);
+        assert_eq!(service.try_trackers(unknown), None);
+        assert_eq!(service.try_empty_swarm_secs(unknown), None);
+        assert_eq!(service.try_waiting_reads(unknown), None);
+        assert_eq!(service.try_slow_swarm_secs(unknown), None);
+        assert!(service.try_query_torrent_status(unknown).is_none());
+        assert!(service.try_get_pieces_status(unknown).is_none());
+        assert!(service.get_cache_manager().is_some());
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn pieces_on_disk_and_read_cached_range__require_a_registered_complete_piece() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = DownloadService::new(dir.path(), &quiet_config()).expect("create service");
+        let content = content_bytes();
+        let info = single_piece_torrent(&content);
+        let info_hash = hex::encode(info.info_hash().unwrap());
+
+        assert!(!service.pieces_on_disk(&info, 0, 0, 128).unwrap());
+        assert!(matches!(
+            service.read_cached_range(&info, 0, 0, 128).unwrap(),
+            CachedRangeRead::Miss
+        ));
+
+        // A piece file that exists but was never registered is still a miss:
+        // the custom storage creates the file on the first block write, so an
+        // in-flight partial piece must not be served as cached.
+        let cache = service.get_cache_manager().unwrap();
+        let key = PieceStore::piece_key(&info_hash, 0);
+        let path = cache.lock().unwrap().ensure_piece_dir(&key).unwrap();
+        std::fs::write(&path, &content).unwrap();
+        assert!(!service.pieces_on_disk(&info, 0, 0, 128).unwrap());
+        assert!(matches!(
+            service.read_cached_range(&info, 0, 0, 128).unwrap(),
+            CachedRangeRead::Miss
+        ));
+
+        PieceStore::new(cache)
+            .register_piece(&info_hash, 0, PIECE_LENGTH as u64)
+            .unwrap();
+
+        assert!(service.pieces_on_disk(&info, 0, 0, 128).unwrap());
+        assert!(service
+            .pieces_on_disk(&info, 0, 0, FILE_LENGTH as u32)
+            .unwrap());
+        // An empty range needs no piece at all.
+        assert!(service.pieces_on_disk(&info, 0, 0, 0).unwrap());
+        assert!(matches!(
+            service.read_cached_range(&info, 0, 0, 0).unwrap(),
+            CachedRangeRead::Empty
+        ));
+
+        match service.read_cached_range(&info, 0, 10, 50).unwrap() {
+            CachedRangeRead::Ready(data) => assert_eq!(data, &content[10..60]),
+            other => panic!("expected Ready for a cached range, got {other:?}"),
+        }
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn pieces_on_disk__reports_a_poisoned_cache_lock_as_unknown_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = DownloadService::new(dir.path(), &quiet_config()).expect("create service");
+        let info = single_piece_torrent(&content_bytes());
+        service.shutdown();
+
+        let cache = service.get_cache_manager().unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.lock().unwrap();
+            panic!("poison the cache lock");
+        }));
+        assert!(poisoned.is_err(), "the cache lock must be poisoned");
+
+        match service.pieces_on_disk(&info, 0, 0, 128) {
+            Err(TorrentError::Unknown { code, message }) => {
+                assert_eq!(code, -1);
+                assert_eq!(message, "Cache lock poisoned");
+            }
+            other => panic!("expected poisoned-lock error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn after_shutdown__every_engine_delegation_fails_with_shutdown_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = DownloadService::new(dir.path(), &quiet_config()).expect("create service");
+        let info = Arc::new(single_piece_torrent(&content_bytes()));
+
+        service.shutdown();
+        // Idempotent shutdown: a second bounded stop finds no engine thread
+        // and reports a clean join.
+        assert!(service.shutdown_within(Duration::from_secs(1)));
+        service.shutdown();
+
+        assert_engine_shutdown_error(service.ensure_handle_lightweight(info.clone()));
+        assert_engine_shutdown_error(service.remove_handle("abc"));
+        assert_engine_shutdown_error(service.merge_trackers(info.clone()));
+        assert_engine_shutdown_error(service.pause_torrent_for_test("abc"));
+        assert_engine_shutdown_error(service.resume_torrent_for_test("abc"));
+        assert_engine_shutdown_error(service.get_trackers("abc"));
+        assert_engine_shutdown_error(service.read_file_range(info.clone(), 0, 0, 16));
+        assert_engine_shutdown_error(service.read_file_range_blocking(info, 0, 0, 16));
+    }
+}

@@ -158,29 +158,33 @@ fn fuse_allow_other_enabled() -> io::Result<bool> {
 }
 
 fn user_in_fuse_group() -> bool {
-    use std::fs;
-    if let Ok(group_file) = fs::read_to_string("/etc/group") {
+    let group_file = std::fs::read_to_string("/etc/group").ok();
+    let user = std::env::var("USER").ok();
+    user_in_fuse_group_from(group_file.as_deref(), user.as_deref(), || {
+        std::process::Command::new("groups")
+            .output()
+            .ok()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
+
+fn user_in_fuse_group_from(
+    group_file: Option<&str>,
+    user: Option<&str>,
+    groups_stdout: impl FnOnce() -> Option<String>,
+) -> bool {
+    if let (Some(group_file), Some(user)) = (group_file, user) {
         for line in group_file.lines() {
             let parts: Vec<&str> = line.split(':').collect();
-            if parts.len() >= 4 && parts[0] == "fuse" {
-                let members = parts[3];
-                if let Ok(current_user) = std::env::var("USER") {
-                    if members.split(',').any(|m| m.trim() == current_user) {
-                        return true;
-                    }
-                }
+            if parts.len() >= 4
+                && parts[0] == "fuse"
+                && parts[3].split(',').any(|member| member.trim() == user)
+            {
+                return true;
             }
         }
     }
-
-    if let Ok(output) = std::process::Command::new("groups").output() {
-        let groups = String::from_utf8_lossy(&output.stdout);
-        if groups.split_whitespace().any(|g| g == "fuse") {
-            return true;
-        }
-    }
-
-    false
+    groups_stdout().is_some_and(|groups| groups.split_whitespace().any(|group| group == "fuse"))
 }
 
 /// How many rounds of unmount attempts to make before giving up.  A single
@@ -816,7 +820,11 @@ impl FuseProbeResult {
 /// is what the mount itself needs, so a denied probe identifies the device as
 /// the failing layer instead of the mountpoint or the mount options.
 fn probe_fuse_device() -> FuseProbeResult {
-    match OpenOptions::new().read(true).write(true).open("/dev/fuse") {
+    probe_fuse_device_with(|| OpenOptions::new().read(true).write(true).open("/dev/fuse"))
+}
+
+fn probe_fuse_device_with(open: impl FnOnce() -> io::Result<File>) -> FuseProbeResult {
+    match open() {
         Ok(_) => FuseProbeResult::NotBlocked,
         Err(e) => FuseProbeResult::from_open_error(&e),
     }
@@ -1622,5 +1630,194 @@ mod tests {
         file.write_all(b"x").unwrap();
         file.flush().unwrap();
         assert_eq!(std::fs::read(&nested).unwrap(), b"x");
+    }
+
+    #[test]
+    fn shutdown_signal__wakes_the_parked_designated_thread_and_sets_the_flag() {
+        struct SignalGuard {
+            previous_int: libc::sighandler_t,
+            previous_term: libc::sighandler_t,
+        }
+        impl Drop for SignalGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::signal(libc::SIGINT, self.previous_int);
+                    libc::signal(libc::SIGTERM, self.previous_term);
+                }
+                SHUTDOWN.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let previous_int = unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        let previous_term = unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
+        let _guard = SignalGuard {
+            previous_int,
+            previous_term,
+        };
+
+        SHUTDOWN.store(false, Ordering::SeqCst);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let designated = std::thread::spawn(move || {
+            install_shutdown_signal_handlers();
+            ready_tx.send(()).unwrap();
+            for _ in 0..2 {
+                let parked_at = Instant::now();
+                std::thread::park_timeout(Duration::from_secs(5));
+                let _ = wake_tx.send((SHUTDOWN.load(Ordering::SeqCst), parked_at.elapsed()));
+            }
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("designated thread should install the shutdown handlers");
+
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            SHUTDOWN.store(false, Ordering::SeqCst);
+            unsafe { libc::raise(signal) };
+            let (flag, elapsed) = wake_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("a parked designated thread must wake on the shutdown signal");
+            assert!(flag, "signal {signal} must set the shutdown flag");
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "signal {signal} must wake the parked thread instead of timing out: {elapsed:?}"
+            );
+        }
+        designated.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_log_level__reads_rust_log_when_no_cli_level_is_given() {
+        let previous = std::env::var_os("RUST_LOG");
+        std::env::set_var("RUST_LOG", "debug");
+        assert_eq!(resolve_log_level(None), Level::DEBUG);
+
+        std::env::set_var("RUST_LOG", "not-a-level");
+        assert_eq!(resolve_log_level(None), Level::INFO);
+
+        std::env::remove_var("RUST_LOG");
+        assert_eq!(resolve_log_level(None), Level::INFO);
+
+        match previous {
+            Some(value) => std::env::set_var("RUST_LOG", value),
+            None => std::env::remove_var("RUST_LOG"),
+        }
+    }
+
+    #[test]
+    fn fuse_allow_other_enabled__reflects_the_host_fuse_conf() {
+        let expected = std::fs::read_to_string("/etc/fuse.conf")
+            .ok()
+            .map(|contents| {
+                contents
+                    .lines()
+                    .any(|line| line.trim() == "user_allow_other")
+            });
+        match (fuse_allow_other_enabled(), expected) {
+            (Ok(enabled), Some(expected)) => assert_eq!(enabled, expected),
+            (Err(error), None) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+            (actual, expected) => {
+                panic!("unexpected fuse.conf probe result {actual:?}, expected {expected:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn user_in_fuse_group__uses_controlled_membership_sources() {
+        assert!(user_in_fuse_group_from(
+            Some("fuse:x:105:alice,bob\n"),
+            Some("alice"),
+            || panic!("groups fallback must not run after a group-file match")
+        ));
+        assert!(user_in_fuse_group_from(
+            Some("fuse:x:105: bob , alice \n"),
+            Some("alice"),
+            || None
+        ));
+        assert!(!user_in_fuse_group_from(
+            Some("fuse:x:105:bob\n"),
+            Some("alice"),
+            || Some("alice disk\n".to_owned())
+        ));
+        assert!(user_in_fuse_group_from(
+            Some("fuse:x:105:bob\n"),
+            Some("alice"),
+            || Some("alice fuse\n".to_owned())
+        ));
+        assert!(user_in_fuse_group_from(None, Some("alice"), || Some(
+            "alice fuse\n".to_owned()
+        )));
+        assert!(!user_in_fuse_group_from(
+            Some("fuse:x:105:alice\n"),
+            None,
+            || None
+        ));
+        assert!(!user_in_fuse_group_from(None, Some("alice"), || None));
+    }
+
+    #[test]
+    fn unmount_fuse__rejects_a_nul_path_and_accepts_an_unmounted_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let nul_path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/torrentfs\0bad"));
+        assert!(!unmount_fuse(nul_path));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            unmount_fuse(dir.path()),
+            "a directory without a fuse mount is already detached"
+        );
+    }
+
+    #[test]
+    fn unmount_once__reports_failure_for_a_directory_that_is_not_mounted() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let c_path =
+            std::ffi::CString::new(dir.path().as_os_str().as_bytes()).expect("path without NUL");
+        assert!(!unmount_once(dir.path(), &c_path, 0));
+        assert!(!unmount_once(dir.path(), &c_path, 1));
+    }
+
+    #[test]
+    fn mountpoint_has_fuse_mount__is_false_for_unmounted_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(mountpoint_has_fuse_mount(dir.path()), Some(false));
+        assert_eq!(
+            mountpoint_has_fuse_mount(&dir.path().join("missing")),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn missing_mountpoint_is_created_and_yields_no_setup_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mountpoint = dir.path().join("mnt");
+        assert!(!mountpoint.exists());
+        assert_eq!(mountpoint_setup_status(&mountpoint), None);
+        assert!(mountpoint.is_dir());
+    }
+
+    #[test]
+    fn probe_fuse_device__maps_controlled_open_outcomes() {
+        assert_eq!(
+            probe_fuse_device_with(|| tempfile::tempfile()),
+            FuseProbeResult::NotBlocked
+        );
+        assert_eq!(
+            probe_fuse_device_with(|| Err(io::Error::from_raw_os_error(libc::EACCES))),
+            FuseProbeResult::Blocked
+        );
+        assert_eq!(
+            probe_fuse_device_with(|| Err(io::Error::from_raw_os_error(libc::EPERM))),
+            FuseProbeResult::Blocked
+        );
+        assert_eq!(
+            probe_fuse_device_with(|| Err(io::Error::from_raw_os_error(libc::ENODEV))),
+            FuseProbeResult::NotBlocked
+        );
+        assert_eq!(
+            probe_fuse_device_with(|| Err(io::Error::new(io::ErrorKind::Other, "probe failed"))),
+            FuseProbeResult::NotBlocked
+        );
     }
 }

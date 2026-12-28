@@ -1251,4 +1251,482 @@ mod tests {
             trackers_after.len()
         );
     }
+
+    fn named_torrent_bencode(
+        announce_url: &str,
+        total: usize,
+        piece_length: usize,
+        name: &str,
+    ) -> Vec<u8> {
+        use sha1_smol::Sha1;
+        let content = (0..total).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        let mut pieces = Vec::new();
+        for chunk in content.chunks(piece_length) {
+            pieces.extend_from_slice(&Sha1::from(chunk).digest().bytes());
+        }
+        let mut t = Vec::new();
+        t.push(b'd');
+        t.extend_from_slice(
+            format!("8:announce{}:{}", announce_url.len(), announce_url).as_bytes(),
+        );
+        t.extend_from_slice(b"4:infod");
+        t.extend_from_slice(format!("6:lengthi{}e", total).as_bytes());
+        t.extend_from_slice(format!("4:name{}:{}", name.len(), name).as_bytes());
+        t.extend_from_slice(format!("12:piece lengthi{}e", piece_length).as_bytes());
+        t.extend_from_slice(format!("6:pieces{}:", pieces.len()).as_bytes());
+        t.extend_from_slice(&pieces);
+        t.extend_from_slice(b"ee");
+        t
+    }
+
+    fn info_hash_hex(bytes: &[u8]) -> String {
+        hex::encode(
+            TorrentInfo::from_bytes(bytes.to_vec())
+                .unwrap()
+                .info_hash()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn persist_torrent__rejects_invalid_bencode_with_corrupt_torrent() {
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let svc = TorrentService::new(db.clone(), None);
+
+        let result = svc.persist_torrent(b"not-a-torrent", "src", "bad.torrent");
+        assert!(
+            matches!(result, Err(FsError::CorruptTorrent(_))),
+            "invalid bencode must surface as CorruptTorrent"
+        );
+        assert!(db.lock().unwrap().get_all_torrents().unwrap().is_empty());
+        assert!(!svc.torrent_exists_by_id(1));
+    }
+
+    #[test]
+    fn persist_torrent__reports_fresh_reused_and_overwritten_sources() {
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let svc = TorrentService::new(db.clone(), None);
+
+        let alpha = named_torrent_bencode("http://tracker.example.com/announce", 32, 16, "alpha");
+        let beta = named_torrent_bencode("http://tracker.example.com/announce", 48, 16, "beta");
+
+        let first = svc
+            .persist_torrent(&alpha, "dir/sub", "alpha.torrent")
+            .unwrap();
+        assert!(first.is_new());
+        assert!(!first.content_changed());
+        assert_eq!(first.changed_root_names(), ["alpha".to_string()]);
+        assert_eq!(
+            svc.content_version(first.source_id()),
+            Some(ContentVersion::Current(first.content_id()))
+        );
+        assert_eq!(svc.content_version(999_999), None);
+        let file_id = db
+            .lock()
+            .unwrap()
+            .get_files_by_torrent_id(first.source_id())
+            .unwrap()[0]
+            .id;
+        let identity = svc
+            .prepared_file_identity(first.source_id(), file_id)
+            .expect("persist prepares the file identity");
+        let expected_hash = info_hash_hex(&alpha);
+        assert_eq!(&*identity.info_hash, expected_hash.as_str());
+        assert_eq!(identity.file_index, 0);
+        assert_eq!(identity.content_id, first.content_id());
+        assert_eq!(svc.file_identity_query_count(), 1);
+        assert_eq!(svc.file_identity_rows_read(), 1);
+
+        // Same bytes at another source path reuse the content row but create
+        // a fresh source entry.
+        let reused = svc
+            .persist_torrent(&alpha, "other", "alpha.torrent")
+            .unwrap();
+        assert!(reused.is_new());
+        assert!(!reused.content_changed());
+        assert_eq!(reused.content_id(), first.content_id());
+        assert_ne!(reused.source_id(), first.source_id());
+
+        // Re-persisting the same bytes at the same source changes nothing.
+        let idempotent = svc
+            .persist_torrent(&alpha, "dir/sub", "alpha.torrent")
+            .unwrap();
+        assert!(!idempotent.is_new());
+        assert!(!idempotent.content_changed());
+        assert_eq!(idempotent.content_id(), first.content_id());
+
+        // Different content at the same source reports both the replaced and
+        // the landed root entries.
+        let overwritten = svc
+            .persist_torrent(&beta, "dir/sub", "alpha.torrent")
+            .unwrap();
+        assert!(!overwritten.is_new());
+        assert!(overwritten.content_changed());
+        assert_ne!(overwritten.content_id(), first.content_id());
+        assert_eq!(overwritten.source_id(), first.source_id());
+        let mut roots = overwritten.changed_root_names().to_vec();
+        roots.sort();
+        assert_eq!(roots, vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(
+            svc.content_version(overwritten.source_id()),
+            Some(ContentVersion::Current(overwritten.content_id()))
+        );
+
+        // The empty source path is the metadata root and still persists.
+        let rooted = svc.persist_torrent(&beta, "", "beta.torrent").unwrap();
+        assert!(rooted.is_new());
+        assert!(db
+            .lock()
+            .unwrap()
+            .get_torrent_by_filename_and_source_path("beta.torrent", "")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn database_lock_poisoning__is_reported_as_lock_poisoned_by_every_operation() {
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = db.lock().unwrap();
+            panic!("poison the database mutex");
+        }));
+        assert!(db.is_poisoned());
+
+        let svc = TorrentService::new(db.clone(), None);
+        let bytes = named_torrent_bencode("http://tracker.example.com/announce", 32, 16, "poison");
+
+        assert!(matches!(
+            svc.persist_torrent(&bytes, "src", "p.torrent"),
+            Err(FsError::LockPoisoned)
+        ));
+        assert_eq!(
+            svc.add_torrent(&bytes, "src", "p.torrent").unwrap_err(),
+            FsError::LockPoisoned
+        );
+        assert_eq!(
+            svc.remove_torrent("p.torrent", "src").unwrap_err(),
+            FsError::LockPoisoned
+        );
+        assert_eq!(
+            svc.rename_torrent("p.torrent", "src", "q.torrent", "src")
+                .unwrap_err(),
+            FsError::LockPoisoned
+        );
+        assert_eq!(
+            svc.rename_torrent_overwriting("p.torrent", "src", "q.torrent", "src")
+                .unwrap_err(),
+            FsError::LockPoisoned
+        );
+        assert_eq!(
+            svc.ensure_metadata_directories("src").unwrap_err(),
+            FsError::LockPoisoned
+        );
+        assert_eq!(
+            svc.delete_metadata_directory("src").unwrap_err(),
+            FsError::LockPoisoned
+        );
+        assert_eq!(
+            svc.rename_metadata_directory("src", "dst", "dst")
+                .unwrap_err(),
+            FsError::LockPoisoned
+        );
+        assert!(!svc.torrent_exists_by_id(1));
+        assert_eq!(
+            svc.get_torrent_with_files(1).unwrap_err(),
+            FsError::LockPoisoned
+        );
+        assert_eq!(
+            svc.prepare_file_identities(1).unwrap_err(),
+            FsError::LockPoisoned
+        );
+    }
+
+    #[test]
+    fn register_torrent_handle__keeps_the_persisted_row_when_the_engine_is_unavailable() {
+        let temp_dir = TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().join("cache");
+        let config = TorrentfsConfig::default_config();
+        let download_service = Arc::new(DownloadService::new(&cache_dir, &config).unwrap());
+        download_service.shutdown();
+
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let svc = TorrentService::new(db.clone(), Some(download_service));
+
+        let bytes = named_torrent_bencode("http://tracker.example.com/announce", 32, 16, "offline");
+        // Fresh source -> ensure_handle_lightweight fails against the stopped engine.
+        svc.add_torrent(&bytes, "src", "offline.torrent").unwrap();
+        // Duplicate source -> merge_trackers fails against the stopped engine.
+        svc.add_torrent(&bytes, "src", "offline.torrent").unwrap();
+
+        let row = db
+            .lock()
+            .unwrap()
+            .get_torrent_by_filename_and_source_path("offline.torrent", "src")
+            .unwrap();
+        assert!(
+            row.is_some(),
+            "persistence must not depend on handle registration"
+        );
+    }
+
+    #[test]
+    fn remove_torrent__purges_pieces_even_when_the_engine_handle_is_gone() {
+        let temp_dir = TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().join("cache");
+        let info_hash = "1111111111111111111111111111111111111111".to_string();
+        let (download_service, piece_key) = service_with_piece(&cache_dir, &info_hash);
+        let uncached_hash = "2222222222222222222222222222222222222222".to_string();
+
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        {
+            let mut guard = db.lock().unwrap();
+            insert_torrent(&mut guard, "src", "gone.torrent", &info_hash);
+            insert_torrent(&mut guard, "nocache", "nocache.torrent", &uncached_hash);
+        }
+        let svc = TorrentService::new(db.clone(), Some(download_service.clone()));
+
+        // A row whose info_hash has no cache directory still removes cleanly.
+        let removed_uncached = svc.remove_torrent("nocache.torrent", "nocache").unwrap();
+        assert_eq!(removed_uncached, Some((2, uncached_hash)));
+
+        download_service.shutdown();
+        let removed = svc.remove_torrent("gone.torrent", "src").unwrap();
+        assert_eq!(removed, Some((1, info_hash.clone())));
+        assert!(!cache_dir.join("pieces").join(&info_hash).exists());
+        let cache = download_service.get_cache_manager().unwrap();
+        assert!(!cache.lock().unwrap().has_piece(&piece_key));
+    }
+
+    #[test]
+    fn remove_torrent__skips_pieces_purge_when_the_cache_lock_is_poisoned() {
+        let temp_dir = TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().join("cache");
+        let info_hash = "3333333333333333333333333333333333333333".to_string();
+        let (download_service, _piece_key) = service_with_piece(&cache_dir, &info_hash);
+
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        {
+            let mut guard = db.lock().unwrap();
+            insert_torrent(&mut guard, "src", "poisoned.torrent", &info_hash);
+        }
+        let svc = TorrentService::new(db, Some(download_service.clone()));
+
+        let cache = download_service.get_cache_manager().unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.lock().unwrap();
+            panic!("poison the cache mutex");
+        }));
+
+        let removed = svc.remove_torrent("poisoned.torrent", "src").unwrap();
+        assert_eq!(removed, Some((1, info_hash.clone())));
+        assert!(
+            cache_dir.join("pieces").join(&info_hash).exists(),
+            "purge is best-effort and must not run with a poisoned cache lock"
+        );
+    }
+
+    #[test]
+    fn metadata_directories__persist_rename_and_delete_through_the_service() {
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let svc = TorrentService::new(db.clone(), None);
+
+        svc.ensure_metadata_directories("movies/2024").unwrap();
+        svc.ensure_metadata_directories("movies/2024").unwrap();
+        svc.ensure_metadata_directories("").unwrap();
+        let dirs = db.lock().unwrap().get_all_metadata_directories().unwrap();
+        assert_eq!(
+            dirs.iter()
+                .map(|(_, _, _, p)| p.as_str())
+                .collect::<Vec<_>>(),
+            vec!["movies", "movies/2024"]
+        );
+
+        let bytes = named_torrent_bencode("http://tracker.example.com/announce", 32, 16, "movie");
+        svc.persist_torrent(&bytes, "movies/2024", "movie.torrent")
+            .unwrap();
+        assert!(db
+            .lock()
+            .unwrap()
+            .get_torrent_by_filename_and_source_path("movie.torrent", "movies/2024")
+            .unwrap()
+            .is_some());
+
+        svc.rename_metadata_directory("movies", "films", "films")
+            .unwrap();
+        let dirs = db.lock().unwrap().get_all_metadata_directories().unwrap();
+        assert_eq!(
+            dirs.iter()
+                .map(|(_, _, _, p)| p.as_str())
+                .collect::<Vec<_>>(),
+            vec!["films", "films/2024"]
+        );
+        let root_id = dirs[0].0;
+        let child = &dirs[1];
+        assert_eq!(child.2, "2024");
+        assert_eq!(child.1, Some(root_id));
+        {
+            let guard = db.lock().unwrap();
+            assert!(guard
+                .get_torrent_by_filename_and_source_path("movie.torrent", "movies/2024")
+                .unwrap()
+                .is_none());
+            assert!(guard
+                .get_torrent_by_filename_and_source_path("movie.torrent", "films/2024")
+                .unwrap()
+                .is_some());
+        }
+
+        svc.delete_metadata_directory("films/2024").unwrap();
+        let dirs = db.lock().unwrap().get_all_metadata_directories().unwrap();
+        assert_eq!(
+            dirs.iter()
+                .map(|(_, _, _, p)| p.as_str())
+                .collect::<Vec<_>>(),
+            vec!["films"]
+        );
+    }
+
+    #[test]
+    fn get_torrent_with_files__returns_row_files_and_counts_loads() {
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let svc = TorrentService::new(db.clone(), None);
+        let bytes = named_torrent_bencode("http://tracker.example.com/announce", 32, 16, "alpha");
+        svc.persist_torrent(&bytes, "src", "alpha.torrent").unwrap();
+        let (id, info_hash) = {
+            let guard = db.lock().unwrap();
+            let row = guard
+                .get_torrent_by_filename_and_source_path("alpha.torrent", "src")
+                .unwrap()
+                .unwrap();
+            (row.id, row.info_hash)
+        };
+        assert!(svc.torrent_exists_by_id(id));
+        assert!(!svc.torrent_exists_by_id(id + 1000));
+
+        let loaded = svc.get_torrent_with_files(id).unwrap().expect("row exists");
+        assert_eq!(loaded.0, info_hash);
+        assert_eq!(loaded.1, "src");
+        assert_eq!(loaded.2.len(), 1);
+        assert_eq!(loaded.2[0].path, "alpha");
+        assert_eq!(loaded.2[0].size, 32);
+
+        assert!(svc.get_torrent_with_files(id + 1000).unwrap().is_none());
+        assert_eq!(svc.full_file_list_load_count(), 2);
+    }
+
+    #[test]
+    fn file_identities__are_prepared_once_and_invalidated_per_source() {
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let svc = TorrentService::new(db.clone(), None);
+
+        let alpha = named_torrent_bencode("http://tracker.example.com/announce", 32, 16, "alpha");
+        let beta = named_torrent_bencode("http://tracker.example.com/announce", 48, 16, "beta");
+        let first = svc.persist_torrent(&alpha, "src", "alpha.torrent").unwrap();
+        let second = svc.persist_torrent(&beta, "src2", "beta.torrent").unwrap();
+
+        // Already prepared by the write: re-requesting is a no-op.
+        let queries_before = svc.file_identity_query_count();
+        svc.prepare_file_identities(first.source_id()).unwrap();
+        assert_eq!(svc.file_identity_query_count(), queries_before);
+
+        let first_file = db
+            .lock()
+            .unwrap()
+            .get_files_by_torrent_id(first.source_id())
+            .unwrap()[0]
+            .id;
+        let second_file = db
+            .lock()
+            .unwrap()
+            .get_files_by_torrent_id(second.source_id())
+            .unwrap()[0]
+            .id;
+        assert!(svc
+            .prepared_file_identity(first.source_id(), first_file)
+            .is_some());
+        assert!(svc
+            .prepared_file_identity(second.source_id(), second_file)
+            .is_some());
+
+        svc.invalidate_file_identities(first.source_id());
+        assert!(svc
+            .prepared_file_identity(first.source_id(), first_file)
+            .is_none());
+        assert!(svc
+            .prepared_file_identity(second.source_id(), second_file)
+            .is_some());
+
+        // After invalidation the next preparation reloads the rows.
+        svc.prepare_file_identities(first.source_id()).unwrap();
+        assert_eq!(svc.file_identity_query_count(), queries_before + 1);
+        assert!(svc
+            .prepared_file_identity(first.source_id(), first_file)
+            .is_some());
+    }
+
+    #[test]
+    fn rename_torrent__moves_the_source_row_and_ignores_unknown_entries() {
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let svc = TorrentService::new(db.clone(), None);
+        let alpha = named_torrent_bencode("http://tracker.example.com/announce", 32, 16, "alpha");
+        svc.persist_torrent(&alpha, "src", "alpha.torrent").unwrap();
+
+        svc.rename_torrent("alpha.torrent", "src", "renamed.torrent", "dst")
+            .unwrap();
+        {
+            let guard = db.lock().unwrap();
+            assert!(guard
+                .get_torrent_by_filename_and_source_path("alpha.torrent", "src")
+                .unwrap()
+                .is_none());
+            let moved = guard
+                .get_torrent_by_filename_and_source_path("renamed.torrent", "dst")
+                .unwrap()
+                .expect("renamed row");
+            assert_eq!(moved.source_path, "dst");
+            assert_eq!(moved.filename, "renamed.torrent");
+        }
+        svc.rename_torrent("missing.torrent", "src", "x.torrent", "dst")
+            .unwrap();
+    }
+
+    #[test]
+    fn rename_torrent_overwriting__replaces_the_destination_and_reports_its_hash() {
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let svc = TorrentService::new(db.clone(), None);
+        let alpha = named_torrent_bencode("http://tracker.example.com/announce", 32, 16, "alpha");
+        let beta = named_torrent_bencode("http://tracker.example.com/announce", 48, 16, "beta");
+        let first = svc.persist_torrent(&alpha, "src", "a.torrent").unwrap();
+        let second = svc.persist_torrent(&beta, "dst", "b.torrent").unwrap();
+        let beta_hash = info_hash_hex(&beta);
+        let alpha_hash = info_hash_hex(&alpha);
+
+        let result = svc
+            .rename_torrent_overwriting("a.torrent", "src", "b.torrent", "dst")
+            .unwrap();
+        assert_eq!(
+            result,
+            MoveOverwriteResult::Moved {
+                removed_target: Some((second.source_id(), beta_hash))
+            }
+        );
+        {
+            let guard = db.lock().unwrap();
+            assert!(guard
+                .get_torrent_by_filename_and_source_path("a.torrent", "src")
+                .unwrap()
+                .is_none());
+            let moved = guard
+                .get_torrent_by_filename_and_source_path("b.torrent", "dst")
+                .unwrap()
+                .expect("destination row");
+            assert_eq!(moved.id, first.source_id());
+            assert_eq!(moved.info_hash, alpha_hash);
+        }
+
+        let absent = svc
+            .rename_torrent_overwriting("missing.torrent", "src", "b.torrent", "dst")
+            .unwrap();
+        assert_eq!(absent, MoveOverwriteResult::SourceAbsent);
+    }
 }
