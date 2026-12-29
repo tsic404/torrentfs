@@ -1197,7 +1197,7 @@ pub fn generate_stats(
     db: &Option<Arc<Mutex<Database>>>,
     session_stats: Option<SessionStats>,
     get_cache_manager: impl Fn() -> Option<Arc<Mutex<CacheManager>>>,
-    torrent_data_cache: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    torrent_data_cache: &Arc<Mutex<HashMap<String, super::fs_service::L1RangeEntry>>>,
     listen_addr: &str,
     metrics: Option<MetricsSnapshot>,
 ) -> Vec<u8> {

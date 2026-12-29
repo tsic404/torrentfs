@@ -25,7 +25,7 @@ use crate::cache::CacheManager;
 use crate::config::TorrentfsConfig;
 use crate::db::{Database, MoveOverwriteResult};
 use crate::domain::fs_error::{FsError, FsResult};
-use crate::infrastructure::download::CachedRangeRead;
+use crate::infrastructure::download::{pieces_for_range, CachedRangeRead, PieceStore};
 use crate::infrastructure::metrics::Metrics;
 use crate::metadata::TorrentInfo;
 use crate::services::download::DownloadService;
@@ -49,6 +49,97 @@ use super::stats::{generate_directory_stats, generate_global_stats};
 /// coarse but bounded: the L1 cache is a hot-zone optimization, and
 /// clearing it only causes a few L2 disk re-reads.
 const MAX_L1_ENTRIES: usize = 256;
+
+/// One L1 range cache entry: the bytes a read returned plus the pieces that
+/// served them.  The attribution lets an L1 hit apply per-piece access
+/// accounting (C-5.1.4) and the publication-failure rules (C-5.5.4/C-5.5.7)
+/// without re-reading metadata or the state database.
+#[derive(Clone)]
+pub(crate) struct L1RangeEntry {
+    pub(crate) data: Vec<u8>,
+    info_hash: String,
+    pieces: Vec<i32>,
+}
+
+impl L1RangeEntry {
+    fn for_range(info: &TorrentInfo, file_index: i32, offset: u64, data: Vec<u8>) -> Self {
+        let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let (info_hash, pieces) = pieces_for_range(info, file_index, offset, size);
+        Self {
+            data,
+            info_hash,
+            pieces,
+        }
+    }
+
+    /// Whether any piece that served this range has an uncleared publication
+    /// failure.  C-4.1.8 forbids an L1 hit from skipping C-5.5.4/C-5.5.7.
+    fn has_publish_failure(&self) -> bool {
+        !self.pieces.is_empty()
+            && self
+                .pieces
+                .iter()
+                .any(|&piece| libtorrent_sys::fault::piece_publish_failed(&self.info_hash, piece))
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<u8>> for L1RangeEntry {
+    fn from(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            info_hash: String::new(),
+            pieces: Vec::new(),
+        }
+    }
+}
+
+/// Insert a non-empty range into the L1 cache under its actual returned byte
+/// length (C-4.1.8): a short read prefix must not answer a longer request.
+/// Shared by the L2 synchronous path and the deferred settlement path, which
+/// each insert at most once per request group.
+pub(crate) fn insert_l1_range(
+    cache: &Mutex<HashMap<String, L1RangeEntry>>,
+    file_id: i64,
+    offset: u64,
+    data: &[u8],
+    info: &TorrentInfo,
+    file_index: i32,
+) {
+    if data.is_empty() {
+        return;
+    }
+    let Ok(mut cache) = cache.lock() else {
+        return;
+    };
+    if cache.len() >= MAX_L1_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(
+        format!("{}:{}:{}", file_id, offset, data.len()),
+        L1RangeEntry::for_range(info, file_index, offset, data.to_vec()),
+    );
+}
+
+/// Refresh the per-piece access records for a range answered from L1
+/// (C-5.1.4): the read was served by those pieces, so their cache records
+/// must count the hit even though L2 was bypassed.  Records that are no
+/// longer available are skipped because `record_access` would count them as
+/// misses.
+fn record_l1_hit_access(cache_manager: Option<Arc<Mutex<CacheManager>>>, entry: &L1RangeEntry) {
+    let Some(cache) = cache_manager else {
+        return;
+    };
+    let Ok(mut cache) = cache.lock() else {
+        return;
+    };
+    for &piece in &entry.pieces {
+        let piece_key = PieceStore::piece_key(&entry.info_hash, piece);
+        if cache.is_piece_available(&piece_key) {
+            let _ = cache.record_access(&piece_key);
+        }
+    }
+}
 
 /// how long `rename` waits for a concurrently in-flight
 /// `add_torrent` (spawned detached by `release`) to settle its DB
@@ -195,7 +286,7 @@ pub struct FsService {
     /// kernel, so the failure cannot propagate through `release` itself).
     pub persist_errors: Arc<Mutex<HashMap<(String, String), String>>>,
     pub download_service: Option<Arc<DownloadService>>,
-    pub torrent_data_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    pub torrent_data_cache: Arc<Mutex<HashMap<String, L1RangeEntry>>>,
     pub torrent_info_cache: Arc<Mutex<HashMap<String, Arc<TorrentInfo>>>>,
     pub listen_addr: String,
     pub metrics: Arc<Metrics>,
@@ -3206,14 +3297,32 @@ impl FsService {
         // state database at all. `size` stays in the key so a smaller cached
         // read cannot satisfy a larger request with fewer bytes.
         let cache_key = format!("{}:{}:{}", file_id, offset, size);
-        {
+        let cached = {
             let cache = self
                 .torrent_data_cache
                 .lock()
                 .map_err(|_| FsError::LockPoisoned)?;
-            if let Some(cached) = cache.get(&cache_key) {
+            cache.get(&cache_key).cloned()
+        };
+        if let Some(entry) = cached {
+            if entry.has_publish_failure() {
+                // C-4.1.8: an L1 hit must not skip the publication-failure
+                // rules (C-5.5.4/C-5.5.7).  A piece that failed to publish
+                // since this range was cached makes the entry stale: drop it
+                // and re-judge the read through L2/deferred, where the engine
+                // applies the failure outcome.
+                if let Ok(mut cache) = self.torrent_data_cache.lock() {
+                    cache.remove(&cache_key);
+                }
+            } else {
+                record_l1_hit_access(
+                    self.download_service
+                        .as_ref()
+                        .and_then(|ds| ds.get_cache_manager()),
+                    &entry,
+                );
                 self.metrics.l1_hit();
-                return Ok(ReadOutcome::Ready(cached.clone()));
+                return Ok(ReadOutcome::Ready(entry.data));
             }
         }
         self.metrics.l1_miss();
@@ -3242,19 +3351,14 @@ impl FsService {
                     // populate the L1 range cache so a
                     // repeated read of this exact range is served
                     // from RAM, bypassing L2 disk + metadata fsync.
-                    // Bounded: when the cache is full, clear all
-                    // entries before inserting (review issue 2) —
-                    // coarse but bounded, the L1 cache is a hot-zone
-                    // optimization and clearing it only causes a few
-                    // L2 disk re-reads.
-                    if !data.is_empty() {
-                        if let Ok(mut cache) = self.torrent_data_cache.lock() {
-                            if cache.len() >= MAX_L1_ENTRIES {
-                                cache.clear();
-                            }
-                            cache.insert(cache_key.clone(), data.clone());
-                        }
-                    }
+                    insert_l1_range(
+                        &self.torrent_data_cache,
+                        file_id,
+                        offset,
+                        &data,
+                        &info,
+                        file_index,
+                    );
                     // `info!` here printed ~2 lines per 128 KiB chunk, so a
                     // single `cat`/`cp` of a large seed produced hundreds of
                     // thousands of identical lines.  Read activity is observable
@@ -3291,6 +3395,7 @@ impl FsService {
                         size,
                         info_hash: info_hash.to_string(),
                         torrent_id,
+                        file_id,
                     })
                 }
                 Ok(CachedRangeRead::Miss) => {
@@ -3308,6 +3413,7 @@ impl FsService {
                         size,
                         info_hash: info_hash.to_string(),
                         torrent_id,
+                        file_id,
                     })
                 }
                 Err(e) => {
@@ -4694,10 +4800,10 @@ mod tests {
         svc.read_identities.insert(ino, test_identity(0, 1));
         {
             let mut cache = svc.torrent_data_cache.lock().unwrap();
-            cache.insert("7:0:4".to_string(), content[0..4].to_vec());
-            cache.insert("7:4:4".to_string(), content[4..8].to_vec());
-            cache.insert("7:8:2".to_string(), content[8..10].to_vec());
-            cache.insert("7:6:4".to_string(), content[6..10].to_vec());
+            cache.insert("7:0:4".to_string(), content[0..4].to_vec().into());
+            cache.insert("7:4:4".to_string(), content[4..8].to_vec().into());
+            cache.insert("7:8:2".to_string(), content[8..10].to_vec().into());
+            cache.insert("7:6:4".to_string(), content[6..10].to_vec().into());
         }
 
         for (offset, size, expected) in [
@@ -6258,7 +6364,7 @@ mod tests {
         svc.torrent_data_cache
             .lock()
             .unwrap()
-            .insert(format!("{}:{}:{}", 42, 8, 4), vec![7, 8, 9, 10]);
+            .insert(format!("{}:{}:{}", 42, 8, 4), vec![7, 8, 9, 10].into());
         let out = svc
             .read_data(1, 42, test_identity(0, 1), 8, 4)
             .expect("L1 hit");
@@ -7348,7 +7454,7 @@ mod tests {
     fn stale_inode_pending_read_keeps_its_own_content() {
         let (mut svc, _cache_dir, source_a, file_a, identity, a_hash) = stale_identity_fixture();
 
-        let (info, info_hash, file_index) = match svc
+        let (info, info_hash, file_index, file_id) = match svc
             .read_data(source_a, file_a, identity, 0, 16)
             .expect("uncached read defers")
         {
@@ -7356,8 +7462,9 @@ mod tests {
                 info,
                 info_hash,
                 file_index,
+                file_id,
                 ..
-            } => (info, info_hash, file_index),
+            } => (info, info_hash, file_index, file_id),
             ReadOutcome::Ready(data) => {
                 panic!("uncached read must defer, got {} bytes", data.len())
             }
@@ -7369,9 +7476,13 @@ mod tests {
         );
         assert_eq!(info_hash, a_hash);
         assert_eq!(file_index, 0);
+        assert_eq!(
+            file_id, file_a,
+            "the deferred settlement must backfill L1 under the read's content-scoped file id"
+        );
         assert!(
             svc.torrent_data_cache.lock().unwrap().is_empty(),
-            "a deferred read must not populate L1"
+            "read_data settles nothing itself; only the deferred settlement may backfill L1 (C-4.1.8)"
         );
         let cache = svc.torrent_info_cache.lock().unwrap();
         let cached = cache
@@ -7416,7 +7527,7 @@ mod tests {
         );
         assert!(
             svc.torrent_data_cache.lock().unwrap().is_empty(),
-            "the Ready arm wrote no L1 entry for the empty range"
+            "an empty range must not populate L1 (C-4.1.8)"
         );
         let cache = svc.torrent_info_cache.lock().unwrap();
         let cached = cache
@@ -7470,7 +7581,7 @@ mod tests {
         );
         assert!(
             svc.torrent_data_cache.lock().unwrap().is_empty(),
-            "a failed content lookup must not populate L1"
+            "an error settlement must not populate L1 (C-4.1.8)"
         );
     }
 
@@ -9887,45 +9998,182 @@ mod tests {
     #[test]
     fn l1_cache_evicts_when_full() {
         let svc = bare_service();
-        {
-            let mut cache = svc.torrent_data_cache.lock().unwrap();
-            for i in 0..MAX_L1_ENTRIES {
-                let key = format!("hash:file:{}:4096", i);
-                cache.insert(key, vec![0xABu8; 4096]);
-            }
-            assert_eq!(cache.len(), MAX_L1_ENTRIES);
+        let payload = vec![0xABu8; 4096];
+        let info = TorrentInfo::from_bytes(minimal_torrent_bytes()).expect("parse");
+        for i in 0..MAX_L1_ENTRIES {
+            insert_l1_range(&svc.torrent_data_cache, 1, i as u64, &payload, &info, 0);
         }
+        assert_eq!(svc.torrent_data_cache.lock().unwrap().len(), MAX_L1_ENTRIES);
         // One more insert triggers eviction.
-        {
-            let mut cache = svc.torrent_data_cache.lock().unwrap();
-            if cache.len() >= MAX_L1_ENTRIES {
-                cache.clear();
-            }
-            cache.insert("hash:file:999:4096".to_string(), vec![0xCDu8; 4096]);
-        }
+        let payload = vec![0xCDu8; 4096];
+        insert_l1_range(&svc.torrent_data_cache, 1, 999, &payload, &info, 0);
         let cache = svc.torrent_data_cache.lock().unwrap();
         assert_eq!(
             cache.len(),
             1,
             "cache should have been cleared and now hold only the new entry"
         );
-        assert!(cache.contains_key("hash:file:999:4096"));
+        assert!(cache.contains_key("1:999:4096"));
     }
 
-    /// L1 cache keys include `size` so a
+    /// L1 cache keys include the actual returned length so a
     /// read with a different size at the same offset does not collide.
     #[test]
     fn l1_cache_key_includes_size() {
         let svc = bare_service();
-        let mut cache = svc.torrent_data_cache.lock().unwrap();
-        // Simulate a 4 KB read at offset 0 and a 128 KB read at offset 0.
-        let key_small = format!("{}:{}:{}:{}", "hash", 1, 0u64, 4096u32);
-        let key_large = format!("{}:{}:{}:{}", "hash", 1, 0u64, 131072u32);
-        assert_ne!(key_small, key_large, "keys must differ by size");
-        cache.insert(key_small, vec![0u8; 4096]);
-        cache.insert(key_large, vec![0u8; 131072]);
+        let small = vec![0u8; 4096];
+        let large = vec![0u8; 131072];
+        let info = TorrentInfo::from_bytes(minimal_torrent_bytes()).expect("parse");
+        insert_l1_range(&svc.torrent_data_cache, 42, 0, &small, &info, 0);
+        insert_l1_range(&svc.torrent_data_cache, 42, 0, &large, &info, 0);
+        let cache = svc.torrent_data_cache.lock().unwrap();
+        assert!(cache.contains_key("42:0:4096"));
+        assert!(cache.contains_key("42:0:131072"));
         // Both entries coexist — no truncation.
         assert_eq!(cache.len(), 2);
+    }
+
+    /// An empty result never enters L1, and the key records the bytes actually
+    /// returned so a short prefix cannot satisfy a longer request (C-4.1.8).
+    #[test]
+    fn insert_l1_range_skips_empty_and_keys_by_actual_length() {
+        let svc = bare_service();
+        let info = TorrentInfo::from_bytes(minimal_torrent_bytes()).expect("parse");
+        insert_l1_range(&svc.torrent_data_cache, 7, 4, &[], &info, 0);
+        assert!(svc.torrent_data_cache.lock().unwrap().is_empty());
+
+        insert_l1_range(&svc.torrent_data_cache, 7, 4, b"abc", &info, 0);
+        let cache = svc.torrent_data_cache.lock().unwrap();
+        assert_eq!(
+            cache.get("7:4:3").map(|e| e.data.as_slice()),
+            Some(&b"abc"[..])
+        );
+        assert!(
+            !cache.contains_key("7:4:8"),
+            "a short prefix must not answer a request for more bytes"
+        );
+    }
+
+    /// The inserted entry carries the pieces that served the range, so an L1
+    /// hit can apply C-5.1.4 access accounting without re-reading metadata.
+    #[test]
+    fn l1_entry_attributes_the_pieces_that_served_the_range() {
+        let svc = bare_service();
+        let info = TorrentInfo::from_bytes(minimal_torrent_bytes()).expect("parse");
+        let info_hash = hex::encode(info.info_hash().expect("info hash"));
+        insert_l1_range(&svc.torrent_data_cache, 42, 8, &[1, 2, 3, 4], &info, 0);
+        let cache = svc.torrent_data_cache.lock().unwrap();
+        let entry = cache.get("42:8:4").expect("entry inserted");
+        assert_eq!(entry.info_hash, info_hash);
+        assert_eq!(entry.pieces, vec![0], "the 16-byte file spans piece 0");
+        assert_eq!(entry.data, vec![1, 2, 3, 4]);
+    }
+
+    /// An L1 hit increments the access records of the pieces it was served
+    /// by (C-5.1.4) and skips records that are no longer available, whose
+    /// `record_access` would count as misses.
+    #[test]
+    fn l1_hit_records_access_for_available_pieces_only() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut cache = CacheManager::new(temp_dir.path(), 1024 * 1024).unwrap();
+        let available_key = PieceStore::piece_key(hash, 0);
+        let missing_key = PieceStore::piece_key(hash, 1);
+        cache.add_piece(&available_key, 1024).unwrap();
+        // Incomplete: registered but not verified, so `is_piece_available`
+        // is false.
+        cache.ensure_piece_dir(&missing_key).unwrap();
+        cache.register_incomplete_piece(&missing_key, 1024).unwrap();
+        let misses_before = cache.miss_count;
+
+        let entry = L1RangeEntry {
+            data: vec![1, 2, 3, 4],
+            info_hash: hash.to_string(),
+            pieces: vec![0, 1],
+        };
+        let cache = Arc::new(Mutex::new(cache));
+        record_l1_hit_access(Some(cache.clone()), &entry);
+
+        let cache = cache.lock().unwrap();
+        assert_eq!(
+            cache.piece_hit_count(&available_key),
+            1,
+            "an L1-served read counts as an access of the piece that served it"
+        );
+        assert_eq!(
+            cache.piece_hit_count(&missing_key),
+            0,
+            "an unavailable record must not gain a hit"
+        );
+        assert_eq!(
+            cache.miss_count, misses_before,
+            "skipping an unavailable record must not count as a cache miss"
+        );
+    }
+
+    /// A publication failure on a serving piece makes an L1 entry stale
+    /// (C-4.1.8): `has_publish_failure` reports it, and an unrelated piece's
+    /// record does not.
+    #[test]
+    fn l1_entry_reports_publish_failure_on_its_serving_pieces() {
+        let hash = "f00d000000000000000000000000000000000000";
+        let entry = L1RangeEntry {
+            data: vec![0u8; 4096],
+            info_hash: hash.to_string(),
+            pieces: vec![1, 2],
+        };
+        assert!(!entry.has_publish_failure());
+
+        libtorrent_sys::fault::mark_piece_publish_failed(hash, 2);
+        assert!(
+            entry.has_publish_failure(),
+            "a failed serving piece must be reported"
+        );
+        let other = L1RangeEntry {
+            data: vec![0u8; 4096],
+            info_hash: hash.to_string(),
+            pieces: vec![0, 1],
+        };
+        assert!(!other.has_publish_failure());
+
+        libtorrent_sys::fault::clear_piece_publish_failed(hash, 2);
+        assert!(!entry.has_publish_failure());
+    }
+
+    /// `read_data` drops an L1 entry whose serving piece has a publication
+    /// failure and re-judges the read through the L2/deferred path, which
+    /// applies C-5.5.4/C-5.5.7 (C-4.1.8).
+    #[test]
+    fn read_data_drops_l1_entry_whose_piece_failed_to_publish() {
+        let mut svc = bare_service();
+        let torrent_bytes = minimal_torrent_named("l1-failed-piece");
+        let info = TorrentInfo::from_bytes(torrent_bytes).expect("parse");
+        let info_hash = hex::encode(info.info_hash().expect("info hash"));
+        insert_l1_range(&svc.torrent_data_cache, 42, 8, &[1, 2, 3, 4], &info, 0);
+        assert!(svc
+            .torrent_data_cache
+            .lock()
+            .unwrap()
+            .contains_key("42:8:4"));
+
+        libtorrent_sys::fault::mark_piece_publish_failed(&info_hash, 0);
+        let out = svc.read_data(1, 42, test_identity(0, 1), 8, 4);
+        libtorrent_sys::fault::clear_piece_publish_failed(&info_hash, 0);
+
+        match out {
+            Err(e) => assert!(
+                matches!(e, FsError::Internal(_)),
+                "the stale entry must fall through to the missing-download-manager path"
+            ),
+            Ok(_) => panic!("a publish-failed serving piece must not be served from L1"),
+        }
+        assert!(
+            !svc.torrent_data_cache
+                .lock()
+                .unwrap()
+                .contains_key("42:8:4"),
+            "the stale L1 entry must be dropped"
+        );
     }
 
     #[test]

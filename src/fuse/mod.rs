@@ -240,8 +240,20 @@ impl<R: PendingReply> PendingTable<R> {
     /// Resolve a pending group with data, fanning out to every waiter.  Returns
     /// the number of waiters resolved.
     fn resolve(&self, id: u64, data: &[u8]) -> usize {
+        self.resolve_with(id, data, || {})
+    }
+
+    /// Resolve with data, running `before_reply` once just before the first
+    /// waiter is answered. The hook is skipped when the group already expired
+    /// or was cancelled (no waiters left) or the settlement is empty, so a
+    /// coalesced settlement backfills L1 at most once and only for a reply
+    /// that actually delivers bytes (C-4.1.8).
+    fn resolve_with(&self, id: u64, data: &[u8], before_reply: impl FnOnce()) -> usize {
         match self.remove_group(id) {
             Some(group) => {
+                if !data.is_empty() {
+                    before_reply();
+                }
                 let n = group.waiters.len();
                 for waiter in group.waiters {
                     waiter.reply.resolve_data(data);
@@ -386,12 +398,18 @@ impl<R: PendingReply> PendingTable<R> {
     /// with `pieces_on_disk`'s summed sizes) becomes `ENODATA`, not a 0-byte
     /// reply — which the kernel reads as EOF (`dd` exits 0, hiding the failure).
     /// `size > 0` for deferred reads; `size == 0` is a legitimate EOF, passed
-    /// through unchanged.
-    fn resolve_or_enodata(&self, id: u64, data: &[u8], size: u32) -> usize {
+    /// through unchanged. `before_reply` runs once only on the data path.
+    fn resolve_or_enodata_with(
+        &self,
+        id: u64,
+        data: &[u8],
+        size: u32,
+        before_reply: impl FnOnce(),
+    ) -> usize {
         if data.is_empty() && size > 0 {
             self.resolve_error(id, libc::ENODATA)
         } else {
-            self.resolve(id, data)
+            self.resolve_with(id, data, before_reply)
         }
     }
 }
@@ -809,6 +827,7 @@ impl Filesystem for TorrentFs {
                 size,
                 info_hash,
                 torrent_id,
+                file_id,
             }) => {
                 // Register under the content id of the identity this inode was
                 // read through: the same immutable snapshot that produced the
@@ -892,6 +911,8 @@ impl Filesystem for TorrentFs {
                             Some(ds) => {
                                 let metrics = self.service.metrics.clone();
                                 let pt = self.pending_table.clone();
+                                let cache = self.service.torrent_data_cache.clone();
+                                let l1_info = info.clone();
                                 let job = Box::new(move || {
                                     match ds
                                         .read_file_range_blocking(info, file_index, offset, size)
@@ -912,12 +933,23 @@ impl Filesystem for TorrentFs {
                                                 id,
                                                 offset
                                             );
-                                            // `resolve_or_enodata`
-                                            // guards against `Ok(empty)` for a
-                                            // non-zero `size`.  Resolves every
+                                            // `resolve_or_enodata_with` guards
+                                            // against `Ok(empty)` for a non-zero
+                                            // `size`, backfills L1 once before
+                                            // fanning out, and resolves every
                                             // coalesced waiter with the shared
-                                            // result.
-                                            let n = pt.resolve_or_enodata(id, &data, size);
+                                            // result (C-4.1.8).
+                                            let n =
+                                                pt.resolve_or_enodata_with(id, &data, size, || {
+                                                    fs_service::insert_l1_range(
+                                                        &cache,
+                                                        file_id,
+                                                        offset,
+                                                        &data,
+                                                        &l1_info,
+                                                        file_index,
+                                                    );
+                                                });
                                             metrics.pending_reads_dec_n(n);
                                         }
                                         Err(e) => {
@@ -1349,7 +1381,7 @@ mod pending_tests {
 
         // Worker got Ok(empty) for size=4096 → resolve_or_enodata must
         // translate to ENODATA.
-        table.resolve_or_enodata(id, &[], 4096);
+        table.resolve_or_enodata_with(id, &[], 4096, || {});
 
         assert_eq!(
             last_errno.load(Ordering::Relaxed),
@@ -1376,7 +1408,7 @@ mod pending_tests {
             key(0),
         ));
 
-        table.resolve_or_enodata(id, &[], 0);
+        table.resolve_or_enodata_with(id, &[], 0, || {});
 
         assert_eq!(
             last_errno.load(Ordering::Relaxed),
@@ -1403,12 +1435,213 @@ mod pending_tests {
             key(0),
         ));
 
-        table.resolve_or_enodata(id, b"payload", 7);
+        table.resolve_or_enodata_with(id, b"payload", 7, || {});
 
         assert!(
             got_data.load(Ordering::Relaxed),
             "non-empty data must be delivered"
         );
+    }
+
+    /// A deferred success backfills L1 once for the whole coalesced group,
+    /// after removing the group and before answering any waiter (C-4.1.8).
+    #[test]
+    fn settlement_backfills_once_before_replying_to_coalesced_waiters() {
+        let table: PendingTable<MockReply> = PendingTable::new();
+        let (r0, resolves, _errno, got_data) = MockReply::tracked();
+        let (r1, resolves1, _errno1, got_data1) = MockReply::tracked();
+
+        let id = leader(table.insert(
+            r0,
+            9,
+            deadline_in(std::time::Duration::from_secs(60)),
+            key(0),
+        ));
+        match table.insert(
+            r1,
+            9,
+            deadline_in(std::time::Duration::from_secs(60)),
+            key(0),
+        ) {
+            InsertOutcome::Joined => {}
+            InsertOutcome::Leader(_) => panic!("same-range insert must coalesce"),
+        }
+
+        let backfill_calls = Arc::new(AtomicUsize::new(0));
+        let resolves_seen_by_backfill = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&backfill_calls);
+        let seen = Arc::clone(&resolves_seen_by_backfill);
+        let resolves_for_backfill = Arc::clone(&resolves);
+        let n = table.resolve_or_enodata_with(id, b"payload", 7, move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            seen.store(
+                resolves_for_backfill.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        });
+
+        assert_eq!(n, 2);
+        assert_eq!(
+            backfill_calls.load(Ordering::Relaxed),
+            1,
+            "one coalesced settlement must backfill L1 at most once"
+        );
+        assert_eq!(
+            resolves_seen_by_backfill.load(Ordering::Relaxed),
+            0,
+            "backfill must happen before the first waiter is answered"
+        );
+        assert_eq!(resolves.load(Ordering::Relaxed), 1);
+        assert_eq!(resolves1.load(Ordering::Relaxed), 1);
+        assert!(got_data.load(Ordering::Relaxed));
+        assert!(got_data1.load(Ordering::Relaxed));
+    }
+
+    /// A group whose waiters all expired or were cancelled before the worker
+    /// returned must not backfill L1: no reply delivers those bytes.
+    #[test]
+    fn settlement_of_empty_group_does_not_backfill() {
+        for mode in ["expired", "cancelled"] {
+            let table: PendingTable<MockReply> = PendingTable::new();
+            let (r0, resolves, _errno, _got_data) = MockReply::tracked();
+            let deadline = if mode == "expired" {
+                deadline_in(std::time::Duration::from_secs(0))
+            } else {
+                deadline_in(std::time::Duration::from_secs(60))
+            };
+            let id = leader(table.insert(r0, 7, deadline, key(0)));
+            if mode == "expired" {
+                assert_eq!(table.expire(), 1);
+            } else {
+                assert_eq!(table.cancel_by_torrent_id(7), 1);
+            }
+            let resolves_before = resolves.load(Ordering::Relaxed);
+
+            let backfill_calls = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&backfill_calls);
+            let n = table.resolve_or_enodata_with(id, b"payload", 7, move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+            });
+
+            assert_eq!(n, 0, "mode={mode}: no live waiter remains");
+            assert_eq!(
+                backfill_calls.load(Ordering::Relaxed),
+                0,
+                "mode={mode}: a settlement that answers nobody must not backfill L1"
+            );
+            assert_eq!(resolves.load(Ordering::Relaxed), resolves_before);
+        }
+    }
+
+    /// A coalesced group can lose one waiter to expiry or cancellation while
+    /// another waiter is still live. The live waiter's non-empty success must
+    /// still backfill L1 exactly once and before it is answered; the settled
+    /// waiter must keep its error and receive no data (C-4.1.8).
+    #[test]
+    fn settlement_with_a_mixed_waiter_group_backfills_once_for_the_live_waiter() {
+        for mode in ["expired", "cancelled"] {
+            let table: PendingTable<MockReply> = PendingTable::new();
+            let (r0, resolves0, errno0, got_data0) = MockReply::tracked();
+            let (r1, resolves1, errno1, got_data1) = MockReply::tracked();
+            let short_deadline = if mode == "expired" {
+                deadline_in(std::time::Duration::from_secs(0))
+            } else {
+                deadline_in(std::time::Duration::from_secs(60))
+            };
+            let id = leader(table.insert(r0, 7, short_deadline, key(0)));
+            match table.insert(
+                r1,
+                9,
+                deadline_in(std::time::Duration::from_secs(60)),
+                key(0),
+            ) {
+                InsertOutcome::Joined => {}
+                InsertOutcome::Leader(_) => panic!("mode={mode}: same-range insert must coalesce"),
+            }
+            if mode == "expired" {
+                assert_eq!(table.expire(), 1, "mode={mode}: only the overdue waiter expires");
+            } else {
+                assert_eq!(
+                    table.cancel_by_torrent_id(7),
+                    1,
+                    "mode={mode}: only the cancelled torrent's waiter is removed"
+                );
+            }
+            assert_eq!(
+                resolves1.load(Ordering::Relaxed),
+                0,
+                "mode={mode}: the live waiter must still be pending"
+            );
+
+            let backfill_calls = Arc::new(AtomicUsize::new(0));
+            let live_resolves_seen_by_backfill = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&backfill_calls);
+            let seen = Arc::clone(&live_resolves_seen_by_backfill);
+            let live_resolves = Arc::clone(&resolves1);
+            let n = table.resolve_or_enodata_with(id, b"payload", 7, move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                seen.store(live_resolves.load(Ordering::Relaxed), Ordering::Relaxed);
+            });
+
+            assert_eq!(n, 1, "mode={mode}: only the live waiter is answered with data");
+            assert_eq!(
+                backfill_calls.load(Ordering::Relaxed),
+                1,
+                "mode={mode}: a mixed settlement must backfill L1 exactly once"
+            );
+            assert_eq!(
+                live_resolves_seen_by_backfill.load(Ordering::Relaxed),
+                0,
+                "mode={mode}: backfill must happen before the live waiter is answered"
+            );
+            let expected_errno = if mode == "expired" {
+                libc::ENODATA
+            } else {
+                libc::EIO
+            };
+            assert_eq!(errno0.load(Ordering::Relaxed), expected_errno);
+            assert!(!got_data0.load(Ordering::Relaxed));
+            assert_eq!(resolves0.load(Ordering::Relaxed), 1);
+            assert!(got_data1.load(Ordering::Relaxed));
+            assert_eq!(errno1.load(Ordering::Relaxed), 0);
+            assert_eq!(resolves1.load(Ordering::Relaxed), 1);
+
+            let mut repeat_backfill = 0;
+            let n_again = table.resolve_or_enodata_with(id, b"payload", 7, || {
+                repeat_backfill += 1;
+            });
+            assert_eq!(n_again, 0, "mode={mode}: the group is gone after settlement");
+            assert_eq!(repeat_backfill, 0);
+            assert_eq!(backfill_calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    /// Empty results resolve as ENODATA for a non-zero size and must not
+    /// backfill L1 (C-4.1.8).
+    #[test]
+    fn empty_settlement_does_not_backfill() {
+        let table: PendingTable<MockReply> = PendingTable::new();
+        let (r0, _resolves, last_errno, got_data) = MockReply::tracked();
+        let id = leader(table.insert(
+            r0,
+            7,
+            deadline_in(std::time::Duration::from_secs(60)),
+            key(0),
+        ));
+
+        let backfill_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&backfill_calls);
+        table.resolve_or_enodata_with(id, &[], 4096, move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+
+        assert_eq!(
+            backfill_calls.load(Ordering::Relaxed),
+            0,
+            "an empty result must not populate L1"
+        );
+        assert_eq!(last_errno.load(Ordering::Relaxed), libc::ENODATA);
+        assert!(!got_data.load(Ordering::Relaxed));
     }
 
     /// concurrent readers of the same byte range coalesce onto one
