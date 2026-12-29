@@ -75,6 +75,25 @@ fn span_for_read(
     })
 }
 
+/// The info hash and the piece indices whose bytes cover the `size` bytes at
+/// `offset` of `file_index`, clipped to the file end.  Empty when the range
+/// holds no bytes (or the layout is unavailable).
+pub(crate) fn pieces_for_range(
+    info: &TorrentInfo,
+    file_index: i32,
+    offset: u64,
+    size: u32,
+) -> (String, Vec<i32>) {
+    let Ok(layout) = info.layout() else {
+        return (String::new(), Vec::new());
+    };
+    let pieces = match span_for_read(&layout, file_index, offset, size) {
+        Some(span) => (span.start_piece..=span.end_piece).collect(),
+        None => Vec::new(),
+    };
+    (layout.info_hash_hex.clone(), pieces)
+}
+
 #[derive(Clone)]
 pub struct PieceStore {
     cache: Arc<Mutex<CacheManager>>,

@@ -104,6 +104,10 @@ pub enum ReadOutcome {
         info_hash: String,
         /// torrent_id for cancellation on unlink/remove_torrent.
         torrent_id: i64,
+        /// Content-scoped file id of the inode being read; the deferred
+        /// settlement backfills L1 under the same key the read looked up
+        /// (C-4.1.8).
+        file_id: i64,
     },
 }
 
