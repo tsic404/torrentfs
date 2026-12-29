@@ -59,6 +59,13 @@ const MAX_PENDING: usize = 256;
 /// consumer latency.  This is a heuristic safety pad, not a hard guarantee.
 const READ_DEADLINE_MARGIN_SECS: u64 = 5;
 
+/// The FUSE deadline (seconds from the read entry) for a given engine read
+/// budget: the budget plus the dispatch margin.  Exposed so callers and
+/// acceptance carriers assert against the same computation `read()` uses.
+pub fn fuse_read_deadline_secs(budget_secs: u64) -> u64 {
+    budget_secs.saturating_add(READ_DEADLINE_MARGIN_SECS)
+}
+
 /// A reply that can be resolved exactly once — either with data or an errno.
 ///
 /// Implemented for `fuser::ReplyData` in production and for a counting mock in
@@ -855,7 +862,7 @@ impl Filesystem for TorrentFs {
                     .map(|ds| ds.read_wait_budget_secs())
                     .unwrap_or(self.read_timeout_secs);
                 let deadline = crate::domain::time::deadline_after(Duration::from_secs(
-                    budget_secs.saturating_add(READ_DEADLINE_MARGIN_SECS),
+                    fuse_read_deadline_secs(budget_secs),
                 ));
 
                 // Coalesce concurrent readers of the same range onto one engine

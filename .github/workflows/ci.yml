@@ -891,6 +891,14 @@ jobs:
         # that has the device and the capability to mount.
         run: cargo test --locked --release --test acceptance -- tc_recovery_0
 
+      - name: Run weak-network wait-budget acceptance carrier (FUSE)
+        # The weak-network wait-budget / deadline reads need a live FUSE mount.
+        run: cargo test --locked --release --test acceptance -- weak_network_wait_budgets --nocapture
+
+      - name: Run deferred-read backfill acceptance carrier (FUSE)
+        # The deferred-read L1 backfill needs a live FUSE mount.
+        run: cargo test --locked --release --test acceptance -- deferred_read_l1_backfill --nocapture
+
   bindings-drift:
     name: Bindings Drift (regenerate + diff)
     runs-on: ubuntu-24.04
