@@ -27,6 +27,7 @@
 // P0 batch.  Modules are added here as each TC's executable form lands.
 
 mod common;
+mod deferred_read_l1_backfill;
 mod seed_peer;
 mod stats_support;
 mod test_tc_cache_01;
@@ -87,6 +88,7 @@ mod test_tc_stats_05;
 mod test_tc_stats_06;
 mod test_tc_stats_07;
 mod test_tc_stats_08;
+mod weak_network_wait_budgets;
 mod wire_peer;
 
 
@@ -105,6 +107,7 @@ pub const TC_IDS: &[&str] = &[
     "TC-cache-09",
     "TC-cache-10",
     "TC-cache-11",
+    "TC-cache-12",
     "TC-config-01",
     "TC-config-02",
     "TC-config-03",
@@ -114,6 +117,7 @@ pub const TC_IDS: &[&str] = &[
     "TC-config-07",
     "TC-config-08",
     "TC-config-09",
+    "TC-config-10",
     "TC-container-01",
     "TC-container-02",
     "TC-container-03",
@@ -187,6 +191,7 @@ pub const LANDED: &[&str] = &[
     test_tc_cache_09::TC_ID,
     test_tc_cache_10::TC_ID,
     test_tc_cache_11::TC_ID,
+    deferred_read_l1_backfill::TC_ID,
     test_tc_config_01::TC_ID,
     test_tc_config_02::TC_ID,
     test_tc_config_03::TC_ID,
@@ -196,6 +201,7 @@ pub const LANDED: &[&str] = &[
     test_tc_config_07::TC_ID,
     test_tc_config_08::TC_ID,
     test_tc_config_09::TC_ID,
+    weak_network_wait_budgets::TC_ID,
     test_tc_ingest_02::TC_ID,
     test_tc_ingest_03::TC_ID,
     test_tc_ingest_04::TC_ID,
@@ -270,27 +276,42 @@ pub const SCRIPT_FORM: &[&str] = &[
 pub const NAMED_CARRIER_SCRIPTS: &[(&str, &str)] =
     &[("TC-ingest-06", "torrent_rejection_retry.sh")];
 
+/// Rust-form TCs whose module is named for what it checks instead of the
+/// design id (`TC-cache-12` → `deferred_read_l1_backfill.rs`).  The header
+/// comment still carries the id, so the TC → carrier mapping stays greppable.
+pub const NAMED_CARRIER_MODULES: &[(&str, &str)] = &[
+    ("TC-cache-12", "deferred_read_l1_backfill.rs"),
+    ("TC-config-10", "weak_network_wait_budgets.rs"),
+];
+
 /// Map a script-form TC id to its script filename: `TC-read-04` →
 /// `tc_read_04.sh`.
 pub fn script_name(tc_id: &str) -> String {
     format!("{}.sh", tc_id.to_lowercase().replace('-', "_"))
 }
 
-/// Map a TC id to its module filename: `TC-read-01` → `test_tc_read_01.rs`.
+/// Map a TC id to its module filename. The default is `TC-read-01` →
+/// `test_tc_read_01.rs`; [`NAMED_CARRIER_MODULES`] overrides the file for TCs
+/// whose module is named for its behavior instead of the design id.
 pub fn module_name(tc_id: &str) -> String {
+    if let Some((_, file)) = NAMED_CARRIER_MODULES.iter().find(|(id, _)| *id == tc_id) {
+        return (*file).to_string();
+    }
     format!("test_{}.rs", tc_id.to_lowercase().replace('-', "_"))
 }
 
 #[cfg(test)]
 mod registry_tests {
-    use super::{module_name, script_name, LANDED, NAMED_CARRIER_SCRIPTS, SCRIPT_FORM, TC_IDS};
+    use super::{
+        module_name, script_name, LANDED, NAMED_CARRIER_SCRIPTS, SCRIPT_FORM, TC_IDS,
+    };
 
     /// The registry must carry exactly the ids this suite knows about, in the
     /// frozen order-independent sense (set equality; order here is just the
     /// sorted listing).  A missing id means the suite silently dropped a
     /// design TC — exactly what QA reports as missing-test-evidence.
     ///
-    /// `docs/03-acceptance.md` fixes 73 ids and all of them are carried here.
+    /// `docs/03-acceptance.md` fixes 75 ids and all of them are carried here.
     /// The count is pinned so a design TC cannot disappear without a
     /// deliberate edit.
     #[test]
@@ -303,7 +324,7 @@ mod registry_tests {
             TC_IDS.len(),
             "TC_IDS must not contain duplicates"
         );
-        assert_eq!(ids.len(), 73, "the suite must carry its 73 design TC ids");
+        assert_eq!(ids.len(), 75, "the suite must carry its 75 design TC ids");
         assert!(
             ids.iter().all(|id| id.starts_with("TC-")),
             "every id must carry the TC- prefix"
