@@ -138,8 +138,8 @@ impl Rig {
             fuse_mount_blocker().is_none(),
             "Rig::start called without checking fuse_mount_blocker() first"
         );
-        let lock = acquire_session_lock();
         let slot = wave_slot();
+        let lock = acquire_session_lock();
         let mut daemon = Daemon::start(Some(config), "info");
         match daemon.wait_for_mount(DAEMON_MOUNT_TIMEOUT) {
             MountGate::Mounted => {}
