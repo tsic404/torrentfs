@@ -447,9 +447,10 @@ def main() -> int:
     classified = {kind: 0 for kind in CANDIDATE_KINDS}
 
     for path in sorted(SRC.rglob("*.rs")):
-        if path.name == "tests.rs":
-            # Test-only module files (`#[cfg(test)] mod tests;`) are not
-            # production source even though they are separate files.
+        if path.name == "tests.rs" or "tests" in path.relative_to(SRC).parts[:-1]:
+            # Test-only module files (`#[cfg(test)] mod tests;` or a `tests/`
+            # submodule declared under `#[cfg(test)]`) are not production
+            # source even though they are separate files.
             continue
         relative = path.relative_to(SRC.parent).as_posix()
         source = path.read_text()
