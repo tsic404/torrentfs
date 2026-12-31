@@ -10,7 +10,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
@@ -21,13 +20,15 @@ use tracing::{debug, error, info, warn};
 
 use sha1_smol::Sha1;
 
-use crate::cache::CacheManager;
 use crate::config::TorrentfsConfig;
-use crate::db::{Database, MoveOverwriteResult};
+use crate::db::MoveOverwriteResult;
 use crate::domain::fs_error::{FsError, FsResult};
 use crate::infrastructure::download::{pieces_for_range, CachedRangeRead, PieceStore};
 use crate::infrastructure::metrics::Metrics;
 use crate::metadata::TorrentInfo;
+use crate::services::boundaries::{EntryInvalidator, ReadCancelSink};
+use crate::services::cache::CacheHandle;
+use crate::services::db::{DbHandle, TorrentDb};
 use crate::services::download::DownloadService;
 use crate::services::torrent::{ContentVersion, FileIdentity, TorrentService};
 
@@ -126,7 +127,7 @@ pub(crate) fn insert_l1_range(
 /// must count the hit even though L2 was bypassed.  Records that are no
 /// longer available are skipped because `record_access` would count them as
 /// misses.
-fn record_l1_hit_access(cache_manager: Option<Arc<Mutex<CacheManager>>>, entry: &L1RangeEntry) {
+fn record_l1_hit_access(cache_manager: Option<CacheHandle>, entry: &L1RangeEntry) {
     let Some(cache) = cache_manager else {
         return;
     };
@@ -231,30 +232,6 @@ fn page_after_offset(entries: &[DirEntry], offset: i64) -> Vec<DirEntry> {
     entries[start..end].to_vec()
 }
 
-/// Sink for kernel dentry invalidation.
-///
-/// Production wires `fuser::Notifier` (via `TorrentFs::notifier_handle`); the
-/// trait exists so tests can record which `data/` entries a daemon-side
-/// removal drops, instead of the concrete type being uninjectable.
-pub trait EntryInvalidator: Send + Sync {
-    /// Drop the kernel's cached dentry for `name` under `parent`.
-    fn inval_entry(&self, parent: u64, name: &OsStr) -> io::Result<()>;
-}
-
-/// Sink the background persist thread uses to settle in-flight reads of a
-/// source row it just repointed, without waiting for another FUSE operation.
-///
-/// Waiters are tagged with the content id from the same authoritative read
-/// that produced their bytes. Only waiters of another content are cancelled:
-/// a read of the landed content carries the landed id and survives a late
-/// cancel keyed on the same source row (C-4.5.3).
-pub trait ReadCancelSink: Send + Sync {
-    /// Cancel every waiter for `torrent_id` that is not for `content_id`;
-    /// `None` cancels all of them (the source row was removed). Returns the
-    /// number of waiters settled with `EIO`.
-    fn cancel_reads_not_for_content(&self, torrent_id: i64, content_id: Option<i64>) -> usize;
-}
-
 /// Send one `inval_entry` and log a failure.
 ///
 /// The persist thread invalidates a superset of what the kernel may hold, so
@@ -272,7 +249,7 @@ fn notify_inval_entry(sink: &Arc<dyn EntryInvalidator>, parent: u64, name: &str)
 
 pub struct FsService {
     pub inode_mgr: InodeManager,
-    pub db: Option<Arc<Mutex<Database>>>,
+    pub db: Option<DbHandle>,
     pub torrent_service: Option<TorrentService>,
     pub processing_torrents: Arc<Mutex<HashMap<(String, String), ()>>>,
     /// signalled whenever an entry is removed from
@@ -933,8 +910,8 @@ impl FsService {
         )
     }
 
-    pub fn new_with_db_and_cache(
-        db: Database,
+    pub fn new_with_db_and_cache<D: TorrentDb + 'static>(
+        db: D,
         cache_path: PathBuf,
         config: &TorrentfsConfig,
     ) -> Self {
@@ -951,7 +928,7 @@ impl FsService {
             (dirs, torrents, torrent_datas)
         };
 
-        let db_arc = Arc::new(Mutex::new(db));
+        let db_arc: DbHandle = Arc::new(Mutex::new(db));
         let torrent_service = TorrentService::new(db_arc.clone(), svc.download_service.clone());
         // Reads validate against the same publish map the write path updates.
         svc.content_versions = torrent_service.content_versions();
@@ -998,8 +975,8 @@ impl FsService {
         svc
     }
 
-    /// Get the CacheManager shared with DownloadService.
-    pub fn get_cache_manager(&self) -> Option<Arc<Mutex<CacheManager>>> {
+    /// Get the piece cache shared with DownloadService.
+    pub fn get_cache_manager(&self) -> Option<CacheHandle> {
         self.download_service
             .as_ref()
             .and_then(|ds| ds.get_cache_manager())
@@ -3685,7 +3662,7 @@ impl FsService {
 /// Pieces still being written (`.incomplete` marker) are excluded via
 /// `unverified_pieces`. Runs detached so it never blocks mount readiness.
 fn spawn_cache_verification(
-    cache: Arc<Mutex<CacheManager>>,
+    cache: CacheHandle,
     infos_by_hash: HashMap<String, Arc<TorrentInfo>>,
 ) {
     let spawned = std::thread::Builder::new()

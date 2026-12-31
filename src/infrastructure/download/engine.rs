@@ -31,7 +31,7 @@ use crate::infrastructure::metrics::Metrics;
 use tracing::{info, warn};
 
 use super::piece_scheduler::{PiecePriorityConfig, PieceScheduler, PieceStatus, ReadId};
-use super::piece_store::PieceStore;
+use super::piece_store::{CachedRangeRead, PieceStore};
 use super::session::{Session, TorrentHandle};
 use super::types::{SessionStats, TorrentState, TorrentStatus};
 
@@ -725,6 +725,39 @@ impl DownloadEngine {
             ))),
             Err(RecvTimeoutError::Disconnected) => Err(Self::disconnected()),
         }
+    }
+
+    /// Check whether all pieces needed for a file range are already on disk.
+    ///
+    /// Synchronous cache-only path: locks the shared cache directly and never
+    /// talks to the engine thread, so it is safe on the FUSE dispatch loop.
+    pub fn pieces_on_disk(
+        &self,
+        info: &TorrentInfo,
+        file_index: i32,
+        offset: u64,
+        size: u32,
+    ) -> TorrentResult<bool> {
+        let cache = self.cache_manager();
+        let cache = cache.lock().map_err(|_| TorrentError::Unknown {
+            code: -1,
+            message: "Cache lock poisoned".to_string(),
+        })?;
+        PieceStore::pieces_on_disk(&cache, info, file_index, offset, size)
+    }
+
+    /// Serve a range from the L2 disk piece cache on the caller's thread.
+    ///
+    /// Cache-only precheck plus read under the shared lock; a miss leaves the
+    /// deferred download path to the caller.
+    pub fn read_cached_range(
+        &self,
+        info: &TorrentInfo,
+        file_index: i32,
+        offset: u64,
+        size: u32,
+    ) -> TorrentResult<CachedRangeRead> {
+        PieceStore::new(self.cache_manager()).read_cached_range(info, file_index, offset, size)
     }
 
     /// Piece status for a torrent (synchronous).

@@ -166,7 +166,7 @@ fn read_path_microbench() {
         torrentfs::InsertTorrentResult::Inserted(id) => id,
         other => panic!("unexpected insert result: {other:?}"),
     };
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<torrentfs::services::db::DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     report("stats_global_render", 200, || {
         generate_global_stats(

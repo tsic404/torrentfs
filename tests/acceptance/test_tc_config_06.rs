@@ -147,7 +147,7 @@ fn measure_first_health_alert(
     else {
         panic!("{name}: expected a fresh insert");
     };
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<torrentfs::services::db::DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     let service = Arc::new(
         DownloadService::new(cache_dir.path(), &config_with_timeouts(read_timeout, no_seeder))

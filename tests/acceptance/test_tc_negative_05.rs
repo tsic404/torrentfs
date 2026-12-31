@@ -22,7 +22,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use torrentfs::fuse::inodes::DATA_INO;
-use torrentfs::{Database, FileEntry, FsService, InsertTorrentResult};
+use torrentfs::{FileEntry, FsService, InsertTorrentResult};
 
 use crate::common::{service_with_state, wave_slot};
 
@@ -71,7 +71,7 @@ impl Tier {
 
 /// Every file of one torrent sits in a single directory, so one listing
 /// carries `entries` rows.
-fn seed_torrent(db: &mut Database, filename: &str, entries: usize) {
+fn seed_torrent(db: &mut dyn torrentfs::services::db::TorrentDb, filename: &str, entries: usize) {
     let source_id = match db
         .insert_torrent(
             "",
@@ -170,7 +170,7 @@ fn measure_tier(entries: usize, label: &str) -> Tier {
             .expect("service owns its database")
             .clone();
         let mut guard = db.lock().expect("lock database");
-        seed_torrent(&mut guard, &filename, entries);
+        seed_torrent(&mut *guard, &filename, entries);
     }
     let dir = bulk_directory(&mut service, &filename);
 

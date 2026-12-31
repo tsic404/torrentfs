@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::cache::CacheManager;
 use crate::db::{Database, FileEntry, InsertTorrentResult};
 use crate::infrastructure::metrics::Metrics;
 use crate::metadata::TorrentInfo;
@@ -2790,6 +2791,10 @@ fn purged_sparse_piece_frees_disk_and_metadata() {
 /// `release` can exercise the full add_torrent path.
 fn service_with_db() -> FsService {
     let db = Database::open_in_memory().expect("in-memory db");
+    service_with_database(db)
+}
+
+fn service_with_database(db: Database) -> FsService {
     let db_arc = Arc::new(Mutex::new(db));
     let metrics = Arc::new(Metrics::new());
     let torrent_service = TorrentService::new(db_arc.clone(), None);
@@ -2947,16 +2952,74 @@ fn insert_source_with_files(
 
 /// Read the last file's row id for the `count`-file source created by
 /// [`insert_wide_torrent`].
-fn last_file_id(svc: &mut FsService) -> i64 {
+fn last_file_id(svc: &mut FsService, source_id: i64) -> i64 {
     let db = svc.db.as_ref().expect("test service has a database");
     let guard = db.lock().expect("test database lock");
     guard
-        .conn
-        .query_row("SELECT MAX(id) FROM torrent_files", [], |row| {
-            row.get::<_, Option<i64>>(0)
-        })
-        .expect("read last file id")
+        .get_files_by_torrent_id(source_id)
+        .expect("read file rows")
+        .last()
         .expect("wide torrent has files")
+        .id
+}
+
+#[test]
+fn last_file_id_follows_the_source_when_source_and_content_ids_differ() {
+    let mut svc = service_with_db();
+    let replaced_source =
+        insert_source_with_files(&mut svc, "replaced", "replaced.torrent", &"a".repeat(40), 1);
+    let replacement_files = vec![FileEntry {
+        path: "replaced.txt".to_string(),
+        size: 7,
+    }];
+    {
+        let db = svc.db.as_ref().expect("test service has a database");
+        let mut guard = db.lock().expect("test database lock");
+        let result = guard
+            .insert_torrent_with_files(
+                "replaced",
+                "replaced",
+                "replaced.torrent",
+                7,
+                &"b".repeat(40),
+                1,
+                &replacement_files,
+            )
+            .expect("replace source content");
+        assert!(
+            matches!(result, InsertTorrentResult::Duplicate(id) if id == replaced_source),
+            "replacing a location keeps its source row and moves it to a fresh content row"
+        );
+    }
+
+    let source_id = insert_wide_torrent(&mut svc, 3);
+    let expected = {
+        let db = svc.db.as_ref().expect("test service has a database");
+        let guard = db.lock().expect("test database lock");
+        let content_id = guard
+            .get_torrent_by_id(source_id)
+            .expect("read source row")
+            .expect("wide source exists")
+            .torrent_id;
+        assert_ne!(
+            content_id, source_id,
+            "fixture must separate source and content ids"
+        );
+        assert!(
+            guard
+                .get_files_by_torrent_id(content_id)
+                .expect("read files by content id")
+                .is_empty(),
+            "content id must not resolve to the wide source's files"
+        );
+        guard
+            .get_file_by_path(source_id, "dir/f2.txt")
+            .expect("read last wide file")
+            .expect("last wide file exists")
+            .id
+    };
+
+    assert_eq!(last_file_id(&mut svc, source_id), expected);
 }
 
 /// `PersistedTorrent::content_changed` must report what the source row
@@ -3163,7 +3226,7 @@ fn open_file_reads_never_load_the_file_table_after_cache_overflow() {
     const FILES: usize = 20_000;
     let mut svc = service_with_db();
     let source_id = insert_wide_torrent(&mut svc, FILES);
-    let file_id = last_file_id(&mut svc);
+    let file_id = last_file_id(&mut svc, source_id);
     let preparations = |svc: &FsService| {
         svc.torrent_service
             .as_ref()
@@ -6997,20 +7060,18 @@ fn drain_drops_the_temporary_projection_without_a_readdir() {
 /// lookup fails with an I/O error and the listing refuses the entry.
 #[test]
 fn data_lookup_rejects_unaddressable_torrent_row_id() {
-    let mut svc = service_with_db();
-    {
-        let db = svc.db.as_ref().unwrap().lock().unwrap();
-        db.conn
-            .execute_batch(
-                "INSERT INTO torrents
-                         (id, info_hash, name, total_size, file_count, status)
-                     VALUES (1000000, 'h-big', 'big', 16, 1, 'pending');
-                     INSERT INTO torrent_sources
-                         (id, torrent_id, source_path, filename)
-                     VALUES (1000000, 1000000, '', 'big.torrent');",
-            )
-            .expect("seed an out-of-range row id");
-    }
+    let db = Database::open_in_memory().expect("in-memory db");
+    db.conn
+        .execute_batch(
+            "INSERT INTO torrents
+                     (id, info_hash, name, total_size, file_count, status)
+                 VALUES (1000000, 'h-big', 'big', 16, 1, 'pending');
+                 INSERT INTO torrent_sources
+                     (id, torrent_id, source_path, filename)
+                 VALUES (1000000, 1000000, '', 'big.torrent');",
+        )
+        .expect("seed an out-of-range row id");
+    let mut svc = service_with_database(db);
 
     let err = svc
         .lookup(DATA_INO, "big.torrent")

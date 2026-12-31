@@ -37,7 +37,7 @@ const NO_SEEDER_WAIT_SECS: i64 = 5;
 fn render_stats(
     torrent_id: i64,
     info_hash: &str,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<torrentfs::services::db::DbHandle>,
     service: &Arc<DownloadService>,
 ) -> String {
     String::from_utf8_lossy(&generate_torrent_stats(
@@ -110,7 +110,7 @@ fn tc_seeding_02_announce_makes_peers_visible_before_first_read() {
 
     let cache_dir = tempfile::TempDir::new().expect("cache dir");
     let service = Arc::new(DownloadService::new(cache_dir.path(), &config).expect("service"));
-    let db = Arc::new(Mutex::new(
+    let db: torrentfs::services::db::DbHandle = Arc::new(Mutex::new(
         Database::open_in_memory().expect("in-memory db"),
     ));
     let torrent_service = TorrentService::new(Arc::clone(&db), Some(Arc::clone(&service)));

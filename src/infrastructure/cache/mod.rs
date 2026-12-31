@@ -1456,6 +1456,121 @@ impl Drop for CacheManager {
     }
 }
 
+impl crate::services::cache::PieceCache for CacheManager {
+    fn record_access(&mut self, piece_key: &str) -> TorrentResult<()> {
+        self.record_access(piece_key)
+    }
+
+    fn add_piece(&mut self, piece_key: &str, size: u64) -> TorrentResult<()> {
+        self.add_piece(piece_key, size)
+    }
+
+    fn register_incomplete_piece(&mut self, piece_key: &str, size: u64) -> TorrentResult<()> {
+        self.register_incomplete_piece(piece_key, size)
+    }
+
+    fn piece_path(&self, piece_key: &str) -> Option<PathBuf> {
+        self.piece_path(piece_key)
+    }
+
+    fn ensure_piece_dir(&self, piece_key: &str) -> TorrentResult<PathBuf> {
+        self.ensure_piece_dir(piece_key)
+    }
+
+    fn read_piece_range(
+        &self,
+        piece_key: &str,
+        offset: u64,
+        size: usize,
+    ) -> TorrentResult<Vec<u8>> {
+        self.read_piece_range(piece_key, offset, size)
+    }
+
+    fn has_piece(&self, piece_key: &str) -> bool {
+        self.has_piece(piece_key)
+    }
+
+    fn piece_metadata_size(&self, piece_key: &str) -> Option<u64> {
+        self.piece_metadata_size(piece_key)
+    }
+
+    fn piece_hit_count(&self, piece_key: &str) -> u64 {
+        self.piece_hit_count(piece_key)
+    }
+
+    fn is_piece_verified(&self, piece_key: &str) -> bool {
+        self.is_piece_verified(piece_key)
+    }
+
+    fn is_piece_available(&self, piece_key: &str) -> bool {
+        self.is_piece_available(piece_key)
+    }
+
+    fn is_piece_incomplete(&self, piece_key: &str) -> bool {
+        self.is_piece_incomplete(piece_key)
+    }
+
+    fn unverified_pieces(&self) -> Vec<String> {
+        self.unverified_pieces()
+    }
+
+    fn mark_verified(&mut self, piece_key: &str) {
+        self.mark_verified(piece_key)
+    }
+
+    fn delete_piece(&mut self, piece_key: &str) -> TorrentResult<()> {
+        self.delete_piece(piece_key)
+    }
+
+    fn pieces_dir_for(&self, info_hash: &str) -> Option<PathBuf> {
+        self.pieces_dir_for(info_hash)
+    }
+
+    fn drop_infohash_state_if_absent(&mut self, info_hash: &str) -> bool {
+        self.drop_infohash_state_if_absent(info_hash)
+    }
+
+    fn has_piece_on_disk(&self, piece_key: &str) -> bool {
+        self.has_piece_on_disk(piece_key)
+    }
+
+    fn piece_on_disk_at_least(&self, piece_key: &str, expected: u64) -> bool {
+        self.piece_on_disk_at_least(piece_key, expected)
+    }
+
+    fn current_size(&self) -> u64 {
+        self.current_size()
+    }
+
+    fn max_cache_size(&self) -> u64 {
+        self.max_cache_size()
+    }
+
+    fn get_all_infohashes(&self) -> Vec<String> {
+        self.get_all_infohashes()
+    }
+
+    fn get_cache_stats_by_infohash(&self, info_hash: &str) -> InfohashCacheStats {
+        self.get_cache_stats_by_infohash(info_hash)
+    }
+
+    fn flush(&mut self) -> TorrentResult<()> {
+        self.flush()
+    }
+
+    fn hit_count(&self) -> u64 {
+        self.hit_count
+    }
+
+    fn miss_count(&self) -> u64 {
+        self.miss_count
+    }
+
+    fn eviction_count(&self) -> u64 {
+        self.eviction_count
+    }
+}
+
 /// Per-info_hash aggregated cache statistics.
 #[derive(Debug, Clone)]
 pub struct InfohashCacheStats {

@@ -799,4 +799,30 @@ impl Database {
             .optional()?;
         Ok(result)
     }
+
+    /// `(file row id, info_hash, content id)` of every file row under one
+    /// source row, in file row order (the metadata ordinal).
+    pub fn file_identities_for_source(
+        &self,
+        source_id: i64,
+    ) -> Result<Vec<(i64, String, i64)>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, t.info_hash, s.torrent_id
+               FROM torrent_sources s
+               JOIN torrent_files f ON f.torrent_id = s.torrent_id
+               JOIN torrents t ON t.id = s.torrent_id
+              WHERE s.id = ?1
+              ORDER BY f.id",
+        )?;
+        let rows = stmt
+            .query_map(params![source_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }

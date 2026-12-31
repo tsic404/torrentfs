@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use crate::db::Database;
+use crate::services::db::DbHandle;
 use crate::domain::fs_error::{FsError, FsResult};
 use crate::fuse::inodes::{DataInode, InodeManager};
 use crate::infrastructure::metadata::TorrentInfo;
@@ -42,7 +42,7 @@ impl DataResolver {
     /// Returns (ino, DataInode) if found.
     pub fn resolve_data_lookup(
         inode_mgr: &InodeManager,
-        db: &Arc<Mutex<Database>>,
+        db: &DbHandle,
         pending_index: &Arc<Mutex<PendingIndexCache>>,
         buffered: &BufferedTorrents,
         parent: u64,
@@ -107,7 +107,7 @@ impl DataResolver {
         }
     }
 
-    fn resolve_data_root_lookup(db: &Arc<Mutex<Database>>, name: &str) -> Option<(u64, DataInode)> {
+    fn resolve_data_root_lookup(db: &DbHandle, name: &str) -> Option<(u64, DataInode)> {
         let db_guard = db.lock().ok()?;
 
         let prefixes = db_guard.get_source_path_prefixes("").ok()?;
@@ -137,7 +137,7 @@ impl DataResolver {
     }
 
     fn resolve_source_path_dir_lookup(
-        db: &Arc<Mutex<Database>>,
+        db: &DbHandle,
         prefix: &str,
         name: &str,
     ) -> Option<(u64, DataInode)> {
@@ -175,7 +175,7 @@ impl DataResolver {
     }
 
     pub fn resolve_torrent_root_lookup(
-        db: &Arc<Mutex<Database>>,
+        db: &DbHandle,
         torrent_id: i64,
         name: &str,
     ) -> Option<(u64, DataInode)> {
@@ -183,7 +183,7 @@ impl DataResolver {
     }
 
     pub fn resolve_torrent_dir_lookup(
-        db: &Arc<Mutex<Database>>,
+        db: &DbHandle,
         torrent_id: i64,
         parent_dir_id: Option<i64>,
         name: &str,
@@ -228,7 +228,7 @@ impl DataResolver {
     /// Lookup a data inode and cache it. Returns (ino, FileType, size).
     pub fn lookup_data_inode(
         inode_mgr: &mut InodeManager,
-        db: &Arc<Mutex<Database>>,
+        db: &DbHandle,
         processing_torrents: &Arc<Mutex<HashMap<(String, String), ()>>>,
         pending_index: &Arc<Mutex<PendingIndexCache>>,
         parent: u64,
@@ -250,7 +250,7 @@ impl DataResolver {
     /// name and file tree from those bytes, not the (now empty) inode.
     pub fn lookup_data_inode_with_buffers(
         inode_mgr: &mut InodeManager,
-        db: &Arc<Mutex<Database>>,
+        db: &DbHandle,
         processing_torrents: &Arc<Mutex<HashMap<(String, String), ()>>>,
         pending_index: &Arc<Mutex<PendingIndexCache>>,
         buffered: &BufferedTorrents,
@@ -531,7 +531,7 @@ impl DataResolver {
     /// set (a rename or removal) could land between them, letting the stale
     /// pre-write version compare equal to a cached key.
     pub fn current_state(
-        db: &Arc<Mutex<Database>>,
+        db: &DbHandle,
         processing_torrents: &Arc<Mutex<HashMap<(String, String), ()>>>,
     ) -> DataListingState {
         let Ok(db_guard) = db.lock() else {
@@ -686,7 +686,7 @@ impl DataResolver {
     /// listing was built).
     pub fn readdir_data(
         inode_mgr: &mut InodeManager,
-        db: &Arc<Mutex<Database>>,
+        db: &DbHandle,
         processing_torrents: &Arc<Mutex<HashMap<(String, String), ()>>>,
         pending_index: &Arc<Mutex<PendingIndexCache>>,
         ino: u64,
@@ -706,7 +706,7 @@ impl DataResolver {
     /// falling back to the filename stem.
     pub fn readdir_data_with_buffers(
         inode_mgr: &mut InodeManager,
-        db: &Arc<Mutex<Database>>,
+        db: &DbHandle,
         processing_torrents: &Arc<Mutex<HashMap<(String, String), ()>>>,
         pending_index: &Arc<Mutex<PendingIndexCache>>,
         buffered: &BufferedTorrents,
@@ -1170,7 +1170,7 @@ impl DataResolver {
     }
 
     /// Get the DB reference, returning a domain error on failure.
-    pub fn get_db(db: &Option<Arc<Mutex<Database>>>) -> FsResult<&Arc<Mutex<Database>>> {
+    pub fn get_db(db: &Option<DbHandle>) -> FsResult<&DbHandle> {
         db.as_ref().ok_or_else(|| {
             error!("Database not available");
             FsError::Internal("database not available".to_string())

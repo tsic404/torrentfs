@@ -24,6 +24,7 @@ mod torrent_ops;
 mod types;
 
 use crate::domain::repository::{FileRepository, TorrentRepository};
+use crate::services::db::TorrentDb;
 
 pub use database::Database;
 pub use types::{
@@ -249,5 +250,62 @@ impl FileRepository for Database {
 
     fn get_source_path_prefixes(&self, prefix: &str) -> Result<Vec<String>, DbError> {
         self.get_source_path_prefixes(prefix)
+    }
+}
+
+impl TorrentDb for Database {
+    fn total_changes(&self) -> u64 {
+        self.total_changes()
+    }
+
+    fn insert_torrent_with_files_and_data(
+        &mut self,
+        source_path: &str,
+        name: &str,
+        filename: &str,
+        total_size: i64,
+        info_hash: &str,
+        file_count: i64,
+        files: &[FileEntry],
+        data: &[u8],
+    ) -> Result<InsertTorrentOutcome, DbError> {
+        self.insert_torrent_with_files_and_data(
+            source_path,
+            name,
+            filename,
+            total_size,
+            info_hash,
+            file_count,
+            files,
+            data,
+        )
+    }
+
+    fn move_torrent_replacing(
+        &mut self,
+        source_filename: &str,
+        source_path: &str,
+        dest_filename: &str,
+        dest_path: &str,
+    ) -> Result<MoveOverwriteResult, DbError> {
+        self.move_torrent_replacing(source_filename, source_path, dest_filename, dest_path)
+    }
+
+    fn count_unique_info_hashes(&self) -> Result<i64, DbError> {
+        self.count_unique_info_hashes()
+    }
+
+    fn get_torrents_by_source_path_prefix(
+        &self,
+        source_path: &str,
+    ) -> Result<Vec<Torrent>, DbError> {
+        self.get_torrents_by_source_path_prefix(source_path)
+    }
+
+    fn file_identities_for_source(
+        &self,
+        source_id: i64,
+    ) -> Result<Vec<(i64, String, i64)>, DbError> {
+        self.file_identities_for_source(source_id)
     }
 }

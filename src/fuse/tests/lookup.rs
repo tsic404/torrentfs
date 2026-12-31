@@ -9,7 +9,7 @@ fn index_cache() -> Arc<Mutex<PendingIndexCache>> {
 /// assert entries use this.
 fn list(
     inode_mgr: &mut InodeManager,
-    db: &Arc<Mutex<Database>>,
+    db: &DbHandle,
     processing_torrents: &Arc<Mutex<HashMap<(String, String), ()>>>,
     pending_index: &Arc<Mutex<PendingIndexCache>>,
     ino: u64,
@@ -19,6 +19,7 @@ fn list(
         .entries
 }
 use crate::db::{Database, InsertTorrentResult};
+use crate::services::db::DbHandle;
 use crate::fuse::inodes::{InodeManager, DATA_INO};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,7 +33,7 @@ use std::time::Duration;
 /// way, so no reverse-order path is introduced.
 #[test]
 fn current_state_holds_the_database_lock_while_reading_the_pending_set() {
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let pending: Arc<Mutex<HashMap<(String, String), ()>>> =
         Arc::new(Mutex::new(HashMap::new()));
     // Hold the second half open, then start the state read.
@@ -82,7 +83,7 @@ fn current_state_holds_the_database_lock_while_reading_the_pending_set() {
 /// disagree, so a stale listing can never be served.
 #[test]
 fn readdir_state_describes_the_listing_it_was_read_with() {
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let mut inode_mgr = InodeManager::new(Duration::from_secs(0));
     let pending = Arc::new(Mutex::new(HashMap::new()));
 
@@ -154,7 +155,7 @@ fn empty_pending() -> Arc<Mutex<HashMap<(String, String), ()>>> {
 }
 
 /// Build a DB with a single torrent at the given source_path.
-fn db_with_torrent(source_path: &str) -> Arc<Mutex<Database>> {
+fn db_with_torrent(source_path: &str) -> DbHandle {
     let mut db = Database::open_in_memory().unwrap();
     let result = db
         .insert_torrent(
@@ -167,7 +168,8 @@ fn db_with_torrent(source_path: &str) -> Arc<Mutex<Database>> {
         )
         .unwrap();
     assert!(matches!(result, InsertTorrentResult::Inserted(_)));
-    Arc::new(Mutex::new(db))
+    let db: DbHandle = Arc::new(Mutex::new(db));
+    db
 }
 
 /// Find the `..` entry's ino from a readdir result.
@@ -320,7 +322,7 @@ fn torrent_root_dotdot_shared_parent_is_stable_across_torrents() {
         .unwrap();
     db.insert_torrent("a/b", "t2", "t2.torrent", 2048, "h2", 1)
         .unwrap();
-    let db = Arc::new(Mutex::new(db));
+    let db: DbHandle = Arc::new(Mutex::new(db));
 
     let expected_parent = InodeManager::make_source_path_dir_ino("a");
 
@@ -377,7 +379,7 @@ fn minimal_torrent_bytes() -> Vec<u8> {
 /// ~0.1-0.5s window before the DB row lands.
 #[test]
 fn lookup_data_root_returns_pending_torrent_instead_of_enoent() {
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let mut inode_mgr = InodeManager::new(Duration::from_secs(0));
 
     // Simulate a `.torrent` file written to metadata/ (root, source_path="")
@@ -437,7 +439,7 @@ fn lookup_data_root_returns_pending_torrent_instead_of_enoent() {
 /// the fallback only applies when `processing_torrents` has the key.
 #[test]
 fn lookup_data_root_returns_none_when_not_pending() {
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let mut inode_mgr = InodeManager::new(Duration::from_secs(0));
     let pending = empty_pending();
 
@@ -459,7 +461,7 @@ fn lookup_data_root_returns_none_when_not_pending() {
 /// `ls data/` shows them during the add_torrent window.
 #[test]
 fn readdir_data_root_includes_pending_torrent() {
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let mut inode_mgr = InodeManager::new(Duration::from_secs(0));
 
     // Write a .torrent file to the metadata inode table.
@@ -493,7 +495,7 @@ fn readdir_data_root_includes_pending_torrent() {
 /// the same source_path must get distinct inodes — no collision.
 #[test]
 fn multiple_pending_torrents_get_distinct_inodes() {
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let mut inode_mgr = InodeManager::new(Duration::from_secs(0));
 
     // Write two .torrent files to metadata/ root.
@@ -562,7 +564,7 @@ fn multiple_pending_torrents_get_distinct_inodes() {
 /// `data/subdir/pending.torrent`, not just `data/pending.torrent`.
 #[test]
 fn source_path_dir_readdir_and_lookup_include_pending_torrent() {
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let mut inode_mgr = InodeManager::new(Duration::from_secs(0));
 
     // Create a metadata subdirectory "sub" so source_path = "sub".
@@ -736,11 +738,11 @@ fn setup_pending_multifile(
     filename: &str,
 ) -> (
     InodeManager,
-    Arc<Mutex<Database>>,
+    DbHandle,
     Arc<Mutex<HashMap<(String, String), ()>>>,
     u64,
 ) {
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let mut inode_mgr = InodeManager::new(Duration::from_secs(0));
 
     // Write the .torrent file to the metadata inode table.
@@ -997,7 +999,7 @@ fn pending_torrent_under_source_path_dir_resolves_internal() {
 /// file inside the root should resolve from bencode.
 #[test]
 fn pending_single_file_torrent_resolves_internal_file() {
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let mut inode_mgr = InodeManager::new(Duration::from_secs(0));
 
     // Write a single-file .torrent (name=foo, length=16).
@@ -1427,7 +1429,7 @@ fn relative_to_root__strips_only_the_root_component() {
 
 #[test]
 fn get_db__returns_the_wired_database_and_rejects_an_absent_one() {
-    let absent: Option<Arc<Mutex<Database>>> = None;
+    let absent: Option<DbHandle> = None;
     let err = match DataResolver::get_db(&absent) {
         Ok(_) => panic!("an absent database must not resolve"),
         Err(err) => err,
@@ -1437,7 +1439,7 @@ fn get_db__returns_the_wired_database_and_rejects_an_absent_one() {
         crate::domain::fs_error::FsError::Internal("database not available".to_string())
     );
 
-    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let db: DbHandle = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
     let present = Some(db.clone());
     let resolved = DataResolver::get_db(&present).expect("wired database");
     assert!(Arc::ptr_eq(resolved, &db));
