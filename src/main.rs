@@ -495,7 +495,7 @@ enum LockWithinError {
 /// Both failure cases mean "do not touch the guarded state during teardown",
 /// but they call for different diagnostics — a held lock points at a running
 /// holder, a poisoned one at an earlier panic.
-fn lock_within<'a, T>(
+fn lock_within<'a, T: ?Sized>(
     mutex: &'a Mutex<T>,
     timeout: Duration,
 ) -> Result<MutexGuard<'a, T>, LockWithinError> {

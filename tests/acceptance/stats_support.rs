@@ -116,10 +116,11 @@ pub fn render(
     torrent_id: i64,
     info_hash: &str,
 ) -> String {
+    let db_handle: Option<torrentfs::services::db::DbHandle> = Some(db.clone());
     let bytes = generate_torrent_stats(
         torrent_id,
         info_hash,
-        &Some(db.clone()),
+        &db_handle,
         &Some(service.clone()),
         || service.get_cache_manager(),
     );

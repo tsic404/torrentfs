@@ -141,7 +141,7 @@ fn tc_negative_04_published_stats_format_satisfies_existing_consumers() {
     let (alpha, alpha_info) = insert(&mut database, "negative-04-alpha", "alpha.torrent");
     let (beta, beta_info) = insert(&mut database, "negative-04-beta", "beta.torrent");
     let alpha_info = Arc::new(alpha_info);
-    let db = Some(Arc::new(Mutex::new(database)));
+    let db: Option<torrentfs::services::db::DbHandle> = Some(Arc::new(Mutex::new(database)));
 
     let cache = tempfile::TempDir::new().expect("cache dir");
     let service = Arc::new(

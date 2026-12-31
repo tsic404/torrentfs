@@ -30,7 +30,7 @@ fn waited_secs(text: &str) -> Option<u64> {
 fn render_stats(
     torrent_id: i64,
     info_hash: &str,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<torrentfs::services::db::DbHandle>,
     service: &Arc<DownloadService>,
 ) -> String {
     String::from_utf8_lossy(&generate_torrent_stats(
@@ -79,7 +79,7 @@ fn test_torrent_stats_reports_a_waiting_read() {
     else {
         panic!("expected a fresh insert");
     };
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<torrentfs::services::db::DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     let cache_dir = temp_dir.path().join("cache");
     let service = Arc::new(DownloadService::new(&cache_dir, &common::local_test_config()).unwrap());

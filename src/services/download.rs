@@ -6,20 +6,20 @@
 //! and non-blocking `.stats` reads use the engine's shared snapshot.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::error::{TorrentError, TorrentResult};
-use crate::infrastructure::cache::CacheManager;
+use crate::error::TorrentResult;
 use crate::infrastructure::config::TorrentfsConfig;
 use crate::infrastructure::download::{
-    DownloadEngine, PieceStatus, PieceStore, SessionStats, TorrentStatus, WaitingReads,
+    DownloadEngine, PieceStatus, SessionStats, TorrentStatus, WaitingReads,
 };
 use crate::infrastructure::metadata::TorrentInfo;
 use crate::infrastructure::metrics::Metrics;
 
+use super::cache::CacheHandle;
+
 pub struct DownloadService {
     engine: Arc<DownloadEngine>,
-    cache_manager: Arc<Mutex<CacheManager>>,
     metrics: Arc<Metrics>,
 }
 
@@ -34,10 +34,8 @@ impl DownloadService {
         metrics: Arc<Metrics>,
     ) -> TorrentResult<Self> {
         let engine = DownloadEngine::new_with_metrics(cache_dir, config, metrics.clone())?;
-        let cache_manager = engine.cache_manager();
         Ok(Self {
             engine: Arc::new(engine),
-            cache_manager,
             metrics,
         })
     }
@@ -152,9 +150,9 @@ impl DownloadService {
         self.engine.no_seeder_read_timeout_secs()
     }
 
-    /// Get the CacheManager shared with the download session.
-    pub fn get_cache_manager(&self) -> Option<Arc<Mutex<CacheManager>>> {
-        Some(self.cache_manager.clone())
+    /// Get the piece cache shared with the download session.
+    pub fn get_cache_manager(&self) -> Option<CacheHandle> {
+        Some(self.engine.cache_manager())
     }
 
     /// Non-blocking torrent status for `.stats`.
@@ -169,7 +167,7 @@ impl DownloadService {
 
     /// Check whether all piece files needed for a file range exist on disk.
     ///
-    /// Uses only the CacheManager (no engine round-trip), so it's safe to call
+    /// Uses only the shared piece cache (no engine round-trip), so it's safe to call
     /// from the FUSE thread while a background download is running.
     pub fn pieces_on_disk(
         &self,
@@ -178,14 +176,7 @@ impl DownloadService {
         offset: u64,
         size: u32,
     ) -> TorrentResult<bool> {
-        let cache = self
-            .cache_manager
-            .lock()
-            .map_err(|_| TorrentError::Unknown {
-                code: -1,
-                message: "Cache lock poisoned".to_string(),
-            })?;
-        PieceStore::pieces_on_disk(&cache, info, file_index, offset, size)
+        self.engine.pieces_on_disk(info, file_index, offset, size)
     }
 
     /// Serve a range from the L2 disk piece cache on the caller's thread.
@@ -200,8 +191,8 @@ impl DownloadService {
         offset: u64,
         size: u32,
     ) -> TorrentResult<crate::infrastructure::download::CachedRangeRead> {
-        let store = PieceStore::new(self.cache_manager.clone());
-        store.read_cached_range(info, file_index, offset, size)
+        self.engine
+            .read_cached_range(info, file_index, offset, size)
     }
 
     /// Blocking read of a file range, driving the piece download if needed.
@@ -238,7 +229,8 @@ impl DownloadService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infrastructure::download::CachedRangeRead;
+    use crate::error::TorrentError;
+    use crate::infrastructure::download::{CachedRangeRead, PieceStore};
     use std::time::Duration;
 
     const PIECE_LENGTH: usize = 16_384;
@@ -375,7 +367,7 @@ mod tests {
             CachedRangeRead::Miss
         ));
 
-        PieceStore::new(cache)
+        PieceStore::new(service.engine.cache_manager())
             .register_piece(&info_hash, 0, PIECE_LENGTH as u64)
             .unwrap();
 

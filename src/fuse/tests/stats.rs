@@ -1,11 +1,13 @@
 use super::*;
+use crate::cache::CacheManager;
+use crate::db::Database;
 
 /// `C-6.5.1`/F6/M6: rendering never blocks on the state database. While
 /// another holder (here an ingest transaction) owns the lock, every stats
 /// layer degrades to `(locked)` instead of waiting for it.
 #[test]
 fn contended_state_lock_degrades_instead_of_blocking() {
-    let db = Some(Arc::new(Mutex::new(
+    let db: Option<DbHandle> = Some(Arc::new(Mutex::new(
         Database::open_in_memory().expect("db"),
     )));
     let guard = db.as_ref().unwrap().lock().expect("lock db");
@@ -474,7 +476,7 @@ fn test_torrent_stats_cache_line_shows_max_cache_size() {
     else {
         panic!("expected a fresh insert");
     };
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     let temp_dir = tempfile::TempDir::new().unwrap();
     let max_bytes = 32 * 1024 * 1024;
@@ -652,7 +654,7 @@ fn test_torrent_stats_english_status() {
     else {
         panic!("expected a fresh insert");
     };
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     let temp_dir = tempfile::TempDir::new().unwrap();
     let cache = Arc::new(Mutex::new(
@@ -732,7 +734,7 @@ fn test_torrent_stats_has_title_line() {
     else {
         panic!("expected a fresh insert");
     };
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     let first = String::from_utf8(generate_torrent_stats(
         first_id,
@@ -823,7 +825,7 @@ fn test_directory_stats_summary_lists_each_torrent() {
         .unwrap();
     db.insert_torrent("os/linux", "debian", "debian.torrent", 2048, "hash-d", 1)
         .unwrap();
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     let stats = generate_directory_stats("os/linux", &db, &None, || None);
     let text = String::from_utf8_lossy(&stats);
@@ -886,7 +888,7 @@ fn directory_stats__includes_descendants_and_excludes_prefix_neighbours() {
     .unwrap();
     db.insert_torrent("", "rootseed", "rootseed.torrent", 8192, "hash-r", 1)
         .unwrap();
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     let stats = generate_directory_stats("os/linux", &db, &None, || None);
     let text = String::from_utf8_lossy(&stats);
@@ -1809,7 +1811,7 @@ fn locked_rendering__returns_the_busy_banner_bytes() {
 #[test]
 fn write_overview__degrades_without_database_cache_or_session_stats() {
     let mut output = String::new();
-    let no_db: Option<Arc<Mutex<Database>>> = None;
+    let no_db: Option<DbHandle> = None;
     let no_cache = || None;
     write_overview(
         &mut output,

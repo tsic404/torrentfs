@@ -50,7 +50,8 @@ fn tc_cache_04_removing_a_torrent_purges_cache_and_metadata() {
     config.local_discovery.lsd_enabled = Some(false);
 
     let service = Arc::new(DownloadService::new(cache_dir.path(), &config).expect("engine"));
-    let db = Arc::new(Mutex::new(Database::open_in_memory().expect("in-memory db")));
+    let db: torrentfs::services::db::DbHandle =
+        Arc::new(Mutex::new(Database::open_in_memory().expect("in-memory db")));
     let torrents = TorrentService::new(Arc::clone(&db), Some(Arc::clone(&service)));
 
     // Ingest exactly as the FUSE release of a written `.torrent` does.

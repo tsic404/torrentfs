@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::cache::CacheManager;
-use crate::db::{Database, Torrent, TorrentStatus};
+use crate::db::{Torrent, TorrentStatus};
+use crate::services::cache::CacheHandle;
+use crate::services::db::DbHandle;
 use crate::infrastructure::config::DEFAULT_NO_SEEDER_READ_TIMEOUT_SECS;
 use crate::infrastructure::download::PieceStatus;
 use crate::infrastructure::download::PieceStore;
@@ -104,9 +105,9 @@ fn write_banner(output: &mut String, subtitle: Option<&str>) {
 fn write_overview(
     output: &mut String,
     creation_time: Duration,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<DbHandle>,
     session_stats: Option<&SessionStats>,
-    get_cache_manager: &impl Fn() -> Option<Arc<Mutex<CacheManager>>>,
+    get_cache_manager: &impl Fn() -> Option<CacheHandle>,
     listen_addr: &str,
 ) {
     let now = std::time::SystemTime::now()
@@ -196,7 +197,7 @@ fn write_connections(output: &mut String, session_stats: Option<&SessionStats>) 
     }
 }
 
-fn write_torrent_overview_counts(output: &mut String, db: &Option<Arc<Mutex<Database>>>) {
+fn write_torrent_overview_counts(output: &mut String, db: &Option<DbHandle>) {
     output.push_str("\n-- Torrents --\n");
     // Rendering never waits for the state database (F6 / C-6.5.1): an ingest
     // transaction can hold the single connection for seconds, so a contended
@@ -244,15 +245,15 @@ fn write_torrent_overview_counts(output: &mut String, db: &Option<Arc<Mutex<Data
 
 fn write_global_cache_summary(
     output: &mut String,
-    get_cache_manager: &impl Fn() -> Option<Arc<Mutex<CacheManager>>>,
+    get_cache_manager: &impl Fn() -> Option<CacheHandle>,
 ) {
     output.push_str("\n-- Cache --\n");
     let (global_hits, global_misses, global_evictions) = if let Some(cm) = get_cache_manager() {
         if let Ok(cm_guard) = cm.try_lock() {
             (
-                cm_guard.hit_count,
-                cm_guard.miss_count,
-                cm_guard.eviction_count,
+                cm_guard.hit_count(),
+                cm_guard.miss_count(),
+                cm_guard.eviction_count(),
             )
         } else {
             (0, 0, 0)
@@ -609,9 +610,9 @@ fn health_alert(
 /// Generate global stats (no per-torrent details, no per-infohash cache breakdown).
 pub fn generate_global_stats(
     creation_time: Duration,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<DbHandle>,
     session_stats: Option<SessionStats>,
-    get_cache_manager: impl Fn() -> Option<Arc<Mutex<CacheManager>>>,
+    get_cache_manager: impl Fn() -> Option<CacheHandle>,
     listen_addr: &str,
     metrics: Option<MetricsSnapshot>,
 ) -> Vec<u8> {
@@ -644,9 +645,9 @@ pub fn generate_global_stats(
 pub fn generate_torrent_stats(
     torrent_id: i64,
     info_hash: &str,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<DbHandle>,
     download_service: &Option<Arc<DownloadService>>,
-    get_cache_manager: impl Fn() -> Option<Arc<Mutex<CacheManager>>>,
+    get_cache_manager: impl Fn() -> Option<CacheHandle>,
 ) -> Vec<u8> {
     let mut output = String::new();
 
@@ -687,7 +688,7 @@ pub(crate) fn generate_torrent_stats_for_row(
     info_hash: &str,
     t: &Torrent,
     download_service: &Option<Arc<DownloadService>>,
-    get_cache_manager: &impl Fn() -> Option<Arc<Mutex<CacheManager>>>,
+    get_cache_manager: &impl Fn() -> Option<CacheHandle>,
 ) -> Vec<u8> {
     let mut output = String::new();
 
@@ -972,9 +973,9 @@ fn summary_torrent_stats(
 /// Generate aggregated stats for all torrents under a given source_path.
 pub fn generate_directory_stats(
     source_path: &str,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<DbHandle>,
     download_service: &Option<Arc<DownloadService>>,
-    get_cache_manager: impl Fn() -> Option<Arc<Mutex<CacheManager>>>,
+    get_cache_manager: impl Fn() -> Option<CacheHandle>,
 ) -> Vec<u8> {
     let mut output = String::new();
 
@@ -1099,8 +1100,8 @@ pub fn generate_directory_stats(
         if let Ok(cm_guard) = cm.try_lock() {
             let (cache_total_size, cache_max_size) =
                 (cm_guard.current_size(), cm_guard.max_cache_size());
-            let global_hits = cm_guard.hit_count;
-            let global_misses = cm_guard.miss_count;
+            let global_hits = cm_guard.hit_count();
+            let global_misses = cm_guard.miss_count();
             let global_total = global_hits + global_misses;
             let hit_rate = if global_total > 0 {
                 (global_hits as f64 / global_total as f64) * 100.0
@@ -1194,9 +1195,9 @@ pub fn generate_directory_stats(
 /// Generate the .stats file content (compatibility wrapper).
 pub fn generate_stats(
     creation_time: Duration,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<DbHandle>,
     session_stats: Option<SessionStats>,
-    get_cache_manager: impl Fn() -> Option<Arc<Mutex<CacheManager>>>,
+    get_cache_manager: impl Fn() -> Option<CacheHandle>,
     torrent_data_cache: &Arc<Mutex<HashMap<String, super::fs_service::L1RangeEntry>>>,
     listen_addr: &str,
     metrics: Option<MetricsSnapshot>,

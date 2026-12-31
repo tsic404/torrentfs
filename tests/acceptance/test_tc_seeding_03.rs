@@ -34,7 +34,7 @@ const HEALTH_ALERT: &str = "⚠ Health: 0 peers / 0 seeds";
 fn render_stats(
     torrent_id: i64,
     info_hash: &str,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<torrentfs::services::db::DbHandle>,
     service: &Arc<DownloadService>,
 ) -> String {
     String::from_utf8_lossy(&generate_torrent_stats(
@@ -73,7 +73,7 @@ fn tc_seeding_03_empty_swarm_alerts_after_grace_and_stats_stay_readable() {
     else {
         panic!("expected a fresh insert");
     };
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<torrentfs::services::db::DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     let mut config = local_test_config();
     config.dht.enabled = Some(false);

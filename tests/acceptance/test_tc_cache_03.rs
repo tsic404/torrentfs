@@ -71,7 +71,7 @@ fn tc_cache_03_evicted_piece_is_cached_again_on_reread() {
     else {
         panic!("expected a fresh torrent row");
     };
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<torrentfs::services::db::DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     // Read the whole 4 MiB file one piece at a time — the shape of a FUSE
     // `cat` — against a cache that only holds 2 MiB.
@@ -90,7 +90,7 @@ fn tc_cache_03_evicted_piece_is_cached_again_on_reread() {
 
     let cache = service.get_cache_manager().expect("cache manager");
     wait_until("an eviction under a cache smaller than the data", Duration::from_secs(60), || {
-        cache.lock().expect("cache lock").eviction_count > 0
+        cache.lock().expect("cache lock").eviction_count() > 0
     });
 
     // Pick a piece the eviction actually removed.  The grid renders the same
@@ -148,7 +148,7 @@ fn tc_cache_03_evicted_piece_is_cached_again_on_reread() {
         evictions > 0,
         "root .stats must report a growing eviction count after the eviction"
     );
-    let live = cache.lock().expect("cache lock").eviction_count;
+    let live = cache.lock().expect("cache lock").eviction_count();
     assert!(
         live > 0 && evictions <= live,
         "root .stats eviction count must track the live counter (rendered {evictions}, live {live})"
@@ -198,7 +198,7 @@ fn read_once(
 
 fn render_leaf(
     service: &Arc<DownloadService>,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<torrentfs::services::db::DbHandle>,
     torrent_id: i64,
     info_hash: &str,
 ) -> String {
@@ -228,7 +228,7 @@ fn piece_tokens(text: &str) -> Option<Vec<String>> {
 
 fn wait_for_marker(
     service: &Arc<DownloadService>,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<torrentfs::services::db::DbHandle>,
     torrent_id: i64,
     info_hash: &str,
     piece: usize,
@@ -275,7 +275,7 @@ fn root_evictions(text: &str) -> Result<u64, String> {
 
 fn wait_for_root_evictions(
     service: &Arc<DownloadService>,
-    db: &Option<Arc<Mutex<Database>>>,
+    db: &Option<torrentfs::services::db::DbHandle>,
     budget: Duration,
 ) -> u64 {
     let deadline = Instant::now() + budget;

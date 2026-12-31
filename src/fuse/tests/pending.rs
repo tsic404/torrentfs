@@ -622,7 +622,7 @@ fn coalesced_group_cancels_only_matching_torrent() {
 #[test]
 fn cancel_reads_not_for_content_spares_waiters_of_landed_content() {
     let table = Arc::new(PendingTable::<MockReply>::new());
-    let sink: Arc<dyn fs_service::ReadCancelSink> = table.clone();
+    let sink: Arc<dyn ReadCancelSink> = table.clone();
 
     let (old_reply, old_resolves, old_errno, _) = MockReply::tracked();
     table.insert_content(

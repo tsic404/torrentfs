@@ -701,13 +701,13 @@ fn fuse_read_of_a_piece_published_with_a_stale_failure_record__clears_it_and_ser
     // The read that timed out on the piece would have registered it through
     // the engine's own incomplete-registration entry; do the same.
     let cache_manager = svc.get_cache_manager().expect("cache manager");
-    torrentfs::PieceStore::new(cache_manager.clone()).register_incomplete_pieces_in_range(
-        &info_hash_hex,
-        last_piece,
-        last_piece,
-    );
-    libtorrent_sys::fault::mark_piece_publish_failed(&info_hash_hex, last_piece);
     let piece_key = format!("{info_hash_hex}:piece:{last_piece}");
+    cache_manager
+        .lock()
+        .expect("cache lock")
+        .register_incomplete_piece(&piece_key, piece_len as u64)
+        .expect("register the published piece as incomplete");
+    libtorrent_sys::fault::mark_piece_publish_failed(&info_hash_hex, last_piece);
     assert!(
         cache_manager
             .lock()

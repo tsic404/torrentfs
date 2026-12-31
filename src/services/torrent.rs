@@ -8,14 +8,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::db::{Database, DbError, FileEntry, MoveOverwriteResult, TorrentFile};
 use crate::domain::fs_error::{FsError, FsResult};
+use crate::domain::types::{FileEntry, MoveOverwriteResult, TorrentFile};
 use crate::infrastructure::cache::remove_dir_all_tolerating_writers;
 use crate::metadata::TorrentInfo;
-use rusqlite::params;
 use tracing::{error, info, warn};
 
 use super::download::DownloadService;
+use super::db::{DbHandle, TorrentDb};
 
 /// `(source row id, file row id) -> content-scoped read identity`.
 type FileIdentityCache = HashMap<(i64, i64), Arc<FileIdentity>>;
@@ -23,7 +23,7 @@ type FileIdentityCache = HashMap<(i64, i64), Arc<FileIdentity>>;
 /// TorrentService wraps database operations for torrent lifecycle management.
 #[derive(Clone)]
 pub struct TorrentService {
-    db: Arc<Mutex<Database>>,
+    db: DbHandle,
     download_service: Option<Arc<DownloadService>>,
     /// `(source row id, file row id) -> content-scoped read identity`.
     ///
@@ -131,7 +131,7 @@ impl PersistedTorrent {
 }
 
 impl TorrentService {
-    pub fn new(db: Arc<Mutex<Database>>, download_service: Option<Arc<DownloadService>>) -> Self {
+    pub fn new(db: DbHandle, download_service: Option<Arc<DownloadService>>) -> Self {
         Self {
             db,
             download_service,
@@ -307,7 +307,7 @@ impl TorrentService {
             // performs no identity query at all, cold or after an L1/L3
             // eviction. A replacement invalidates first so the source row's
             // new content can never be served with the old ordinals.
-            self.prepare_file_identities_locked(&db_guard, outcome.source_id)?;
+            self.prepare_file_identities_locked(&*db_guard, outcome.source_id)?;
             (
                 is_new,
                 content_changed,
@@ -778,7 +778,7 @@ impl TorrentService {
             error!("Database lock poisoned");
             FsError::LockPoisoned
         })?;
-        self.prepare_file_identities_locked(&db_guard, source_id)
+        self.prepare_file_identities_locked(&*db_guard, source_id)
     }
 
     /// Drop the prepared identities of one source row after its content was
@@ -814,29 +814,10 @@ impl TorrentService {
 
     /// Bulk-load `source_id`'s identities while the caller already holds the
     /// database lock.
-    fn prepare_file_identities_locked(&self, db: &Database, source_id: i64) -> FsResult<()> {
-        let mut stmt = db
-            .conn
-            .prepare(
-                "SELECT f.id, t.info_hash, s.torrent_id
-                   FROM torrent_sources s
-                   JOIN torrent_files f ON f.torrent_id = s.torrent_id
-                   JOIN torrents t ON t.id = s.torrent_id
-                  WHERE s.id = ?1
-                  ORDER BY f.id",
-            )
-            .map_err(|e| FsError::from(DbError::from(e)))?;
-        let rows: Vec<(i64, String, i64)> = stmt
-            .query_map(params![source_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(|e| FsError::from(DbError::from(e)))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| FsError::from(DbError::from(e)))?;
+    fn prepare_file_identities_locked(&self, db: &dyn TorrentDb, source_id: i64) -> FsResult<()> {
+        let rows = db
+            .file_identities_for_source(source_id)
+            .map_err(FsError::from)?;
 
         let overflowed = {
             let mut prepared = self

@@ -34,16 +34,17 @@ use fuser::{
 };
 use tracing::{debug, warn};
 
-use crate::cache::CacheManager;
 use crate::config::{TorrentfsConfig, DEFAULT_READ_TIMEOUT_SECS};
-use crate::db::Database;
 use crate::domain::fs_error::FsError;
 use crate::infrastructure::metrics::Metrics;
+use crate::services::boundaries::{EntryInvalidator, ReadCancelSink};
+use crate::services::cache::CacheHandle;
+use crate::services::db::TorrentDb;
 use crate::services::download::DownloadService;
 use crate::services::torrent::ContentVersion;
 
 /// `fuser::Notifier` is the production kernel-cache invalidation sink.
-impl fs_service::EntryInvalidator for fuser::Notifier {
+impl EntryInvalidator for fuser::Notifier {
     fn inval_entry(&self, parent: u64, name: &OsStr) -> std::io::Result<()> {
         fuser::Notifier::inval_entry(self, parent, name)
     }
@@ -420,7 +421,7 @@ impl<R: PendingReply> PendingTable<R> {
         }
     }
 }
-impl<R: PendingReply + Send> fs_service::ReadCancelSink for PendingTable<R> {
+impl<R: PendingReply + Send> ReadCancelSink for PendingTable<R> {
     fn cancel_reads_not_for_content(&self, torrent_id: i64, content_id: Option<i64>) -> usize {
         PendingTable::cancel_reads_not_for_content(self, torrent_id, content_id)
     }
@@ -569,7 +570,7 @@ impl TorrentFs {
         let pending_table = Arc::new(PendingTable::new());
         let metrics = service.metrics.clone();
         Self::spawn_deadline_checker(pending_table.clone(), metrics);
-        let sink: Arc<dyn fs_service::ReadCancelSink> = pending_table.clone();
+        let sink: Arc<dyn ReadCancelSink> = pending_table.clone();
         let _ = service.read_cancel_sink.set(sink);
         let worker_pool = WorkerPool::new(
             Self::download_workers(config),
@@ -589,7 +590,7 @@ impl TorrentFs {
         let pending_table = Arc::new(PendingTable::new());
         let metrics = service.metrics.clone();
         Self::spawn_deadline_checker(pending_table.clone(), metrics);
-        let sink: Arc<dyn fs_service::ReadCancelSink> = pending_table.clone();
+        let sink: Arc<dyn ReadCancelSink> = pending_table.clone();
         let _ = service.read_cancel_sink.set(sink);
         let worker_pool = WorkerPool::new(
             Self::download_workers(&TorrentfsConfig::default_config()),
@@ -604,12 +605,12 @@ impl TorrentFs {
     }
 
     #[allow(dead_code)]
-    pub fn new_with_db(_db: Database) -> Self {
+    pub fn new_with_db<D: TorrentDb + 'static>(_db: D) -> Self {
         Self::new()
     }
 
-    pub fn new_with_db_and_cache(
-        db: Database,
+    pub fn new_with_db_and_cache<D: TorrentDb + 'static>(
+        db: D,
         cache_path: PathBuf,
         config: &TorrentfsConfig,
     ) -> Self {
@@ -618,7 +619,7 @@ impl TorrentFs {
         let pending_table = Arc::new(PendingTable::new());
         let metrics = service.metrics.clone();
         Self::spawn_deadline_checker(pending_table.clone(), metrics);
-        let sink: Arc<dyn fs_service::ReadCancelSink> = pending_table.clone();
+        let sink: Arc<dyn ReadCancelSink> = pending_table.clone();
         let _ = service.read_cancel_sink.set(sink);
         let worker_pool = WorkerPool::new(
             Self::download_workers(config),
@@ -642,18 +643,18 @@ impl TorrentFs {
         self.worker_pool.clone()
     }
 
-    /// clone the [`fs_service::EntryInvalidator`] handle before
+    /// clone the [`EntryInvalidator`] handle before
     /// `spawn_mount2` moves `self`.  After the session is live, `main`
     /// calls `notifier.set(Some(Arc::new(bg.notifier())))` on this handle to
     /// wire the kernel invalidation channel.
     pub fn notifier_handle(
         &self,
-    ) -> Arc<std::sync::OnceLock<Option<Arc<dyn fs_service::EntryInvalidator>>>> {
+    ) -> Arc<std::sync::OnceLock<Option<Arc<dyn EntryInvalidator>>>> {
         self.service.notifier.clone()
     }
 
-    /// Get the CacheManager shared with DownloadService.
-    pub fn get_cache_manager(&self) -> Option<Arc<Mutex<CacheManager>>> {
+    /// Get the piece cache shared with DownloadService.
+    pub fn get_cache_manager(&self) -> Option<CacheHandle> {
         self.service.get_cache_manager()
     }
 

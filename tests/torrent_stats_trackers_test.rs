@@ -42,7 +42,7 @@ fn test_torrent_stats_lists_handle_trackers() {
     else {
         panic!("expected a fresh insert");
     };
-    let db = Some(Arc::new(Mutex::new(db)));
+    let db: Option<torrentfs::services::db::DbHandle> = Some(Arc::new(Mutex::new(db)));
 
     let config = TorrentfsConfig::default_config();
     let cache_dir = temp_dir.path().join("cache");
