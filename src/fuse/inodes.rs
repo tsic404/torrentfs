@@ -4,7 +4,9 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::db;
@@ -172,8 +174,92 @@ pub struct WriteRound {
     pub owner: u64,
 }
 
+/// Shared counter advanced by every write to the metadata inode table.
+///
+/// Snapshots derived from the table (the metadata child index, the
+/// pending-torrent index cache) remember the revision they were built at and
+/// rebuild once it moved, so no table write can leave them serving the old
+/// tree (C-11.5).
+#[derive(Clone)]
+pub(crate) struct NamespaceRevision(Arc<AtomicU64>);
+
+impl NamespaceRevision {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    pub(crate) fn current(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+}
+
+/// The metadata-namespace inode table.
+///
+/// Reads go through `Deref`; every mutation goes through [`Self::insert`],
+/// [`Self::remove`] or [`Self::get_mut`], which advance the
+/// [`NamespaceRevision`] the caches in `NamespaceState` compare against.
+/// Keeping the entries private is what stops a caller from changing the table
+/// without invalidating those caches.
+pub struct InodeTable {
+    entries: HashMap<u64, InodeData>,
+    revision: NamespaceRevision,
+}
+
+impl InodeTable {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            revision: NamespaceRevision::new(),
+        }
+    }
+
+    pub(crate) fn revision(&self) -> NamespaceRevision {
+        self.revision.clone()
+    }
+
+    pub(crate) fn insert(&mut self, ino: u64, data: InodeData) -> Option<InodeData> {
+        let previous = self.entries.insert(ino, data);
+        self.revision.bump();
+        previous
+    }
+
+    pub(crate) fn remove(&mut self, ino: &u64) -> Option<InodeData> {
+        let removed = self.entries.remove(ino);
+        self.revision.bump();
+        removed
+    }
+
+    /// Hands out a mutable entry: the revision moves before the borrow, so a
+    /// write through the returned reference cannot skip invalidation.
+    pub(crate) fn get_mut(&mut self, ino: &u64) -> Option<&mut InodeData> {
+        self.revision.bump();
+        self.entries.get_mut(ino)
+    }
+}
+
+impl Deref for InodeTable {
+    type Target = HashMap<u64, InodeData>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl<'a> IntoIterator for &'a InodeTable {
+    type Item = (&'a u64, &'a InodeData);
+    type IntoIter = std::collections::hash_map::Iter<'a, u64, InodeData>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
 pub struct InodeManager {
-    pub inodes: HashMap<u64, InodeData>,
+    pub inodes: InodeTable,
     pub data_inodes: HashMap<u64, DataInode>,
     pub open_files: HashMap<u64, u64>,
     /// At most one active write round per inode (M-1).
@@ -183,7 +269,7 @@ pub struct InodeManager {
 
 impl InodeManager {
     pub fn new(creation_time: Duration) -> Self {
-        let mut inodes = HashMap::new();
+        let mut inodes = InodeTable::new();
         inodes.insert(
             ROOT_INO,
             InodeData::Directory {
