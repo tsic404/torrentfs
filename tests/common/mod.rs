@@ -69,10 +69,18 @@ pub struct MiniTracker {
     /// seeder stops re-announcing — and therefore never learns the downloader
     /// back — while the downloader's own schedule stays short.
     seeder_interval: Arc<Mutex<u64>>,
+    /// Announce interval handed to downloaders (`left > 0`), 5 s by default so
+    /// peers find each other quickly.  A carrier that must attribute every
+    /// announce after the first to a forced call raises it.
+    leecher_interval: Arc<Mutex<u64>>,
     /// When set, a seeding peer's announce gets an empty peer list, so the
     /// seeder never learns the downloader's address and cannot reconnect
     /// inbound.  The downloader still discovers the seeder and connects out.
     hide_leechers_from_seeders: Arc<Mutex<bool>>,
+    /// When set, every announce reply carries a `min interval` key with this
+    /// many seconds, which libtorrent records as the tracker's minimum
+    /// announce interval for that tracker entry.
+    min_interval: Arc<Mutex<Option<u64>>>,
 }
 
 impl MiniTracker {
@@ -89,13 +97,17 @@ impl MiniTracker {
         let announce_count = Arc::new(Mutex::new(0u64));
         let running = Arc::new(Mutex::new(true));
         let seeder_interval = Arc::new(Mutex::new(5u64));
+        let leecher_interval = Arc::new(Mutex::new(5u64));
         let hide_leechers_from_seeders = Arc::new(Mutex::new(false));
+        let min_interval = Arc::new(Mutex::new(None));
 
         let peers_clone = Arc::clone(&peers);
         let announce_count_clone = Arc::clone(&announce_count);
         let running_clone = Arc::clone(&running);
         let seeder_interval_clone = Arc::clone(&seeder_interval);
+        let leecher_interval_clone = Arc::clone(&leecher_interval);
         let hide_leechers_clone = Arc::clone(&hide_leechers_from_seeders);
+        let min_interval_clone = Arc::clone(&min_interval);
 
         thread::spawn(move || {
             listener
@@ -112,9 +124,11 @@ impl MiniTracker {
                         let p = Arc::clone(&peers_clone);
                         let ac = Arc::clone(&announce_count_clone);
                         let si = Arc::clone(&seeder_interval_clone);
+                        let li = Arc::clone(&leecher_interval_clone);
                         let hl = Arc::clone(&hide_leechers_clone);
+                        let mi = Arc::clone(&min_interval_clone);
                         thread::spawn(move || {
-                            handle_announce(stream, p, ac, si, hl);
+                            handle_announce(stream, p, ac, si, li, hl, mi);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -135,7 +149,9 @@ impl MiniTracker {
             announce_count,
             running,
             seeder_interval,
+            leecher_interval,
             hide_leechers_from_seeders,
+            min_interval,
         }
     }
 
@@ -147,11 +163,24 @@ impl MiniTracker {
         *self.seeder_interval.lock().unwrap() = secs;
     }
 
+    /// Announce interval handed to downloaders (`left > 0`).  Raising it keeps
+    /// the periodic schedule out of the way so an announce after the first is
+    /// attributable to a forced call.
+    pub fn set_leecher_announce_interval(&self, secs: u64) {
+        *self.leecher_interval.lock().unwrap() = secs;
+    }
+
     /// Stop handing the downloader's address to seeding peers.  The seeder
     /// then cannot reconnect inbound; the downloader still discovers it and
     /// connects out, so a carrier can pin down which side reconnects.
     pub fn hide_leechers_from_seeders(&self) {
         *self.hide_leechers_from_seeders.lock().unwrap() = true;
+    }
+
+    /// Advertise a tracker-enforced minimum announce interval in every
+    /// announce reply.
+    pub fn set_min_interval(&self, secs: u64) {
+        *self.min_interval.lock().unwrap() = Some(secs);
     }
 
     /// The announce URL clients should use (e.g. `http://127.0.0.1:XXXXX/announce`).
@@ -191,7 +220,9 @@ fn handle_announce(
     peers: Arc<Mutex<HashMap<[u8; 20], Vec<PeerInfo>>>>,
     announce_count: Arc<Mutex<u64>>,
     seeder_interval: Arc<Mutex<u64>>,
+    leecher_interval: Arc<Mutex<u64>>,
     hide_leechers_from_seeders: Arc<Mutex<bool>>,
+    min_interval: Arc<Mutex<Option<u64>>>,
 ) {
     let mut buf = [0u8; 4096];
     let n = match stream.read(&mut buf) {
@@ -317,9 +348,13 @@ fn handle_announce(
     let interval = if left == 0 {
         *seeder_interval.lock().unwrap()
     } else {
-        5
+        *leecher_interval.lock().unwrap()
     };
-    let response_body = bencode_tracker_response(interval as i64, &compact_peers);
+    let response_body = bencode_tracker_response(
+        interval as i64,
+        &compact_peers,
+        *min_interval.lock().unwrap(),
+    );
 
     eprintln!(
         "MiniTracker: announce from {}:{}, left={}, total_peers={}, returning {} peers ({} compact bytes)",
@@ -380,8 +415,12 @@ fn url_decode_binary(input: &str) -> Result<Vec<u8>, ()> {
 }
 
 /// Build a minimal bencoded tracker response:
-/// `d8:intervali<interval>e5:peers<len>:<compact_peer_list>e`
-fn bencode_tracker_response(interval: i64, compact_peers: &[u8]) -> Vec<u8> {
+/// `d8:intervali<interval>e[12:min intervali<min>e]5:peers<len>:<compact_peer_list>e`
+fn bencode_tracker_response(
+    interval: i64,
+    compact_peers: &[u8],
+    min_interval: Option<u64>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(b'd');
 
@@ -389,6 +428,13 @@ fn bencode_tracker_response(interval: i64, compact_peers: &[u8]) -> Vec<u8> {
     out.extend_from_slice(b"8:intervali");
     out.extend_from_slice(interval.to_string().as_bytes());
     out.push(b'e');
+
+    // "min interval" i<secs>e
+    if let Some(min_interval) = min_interval {
+        out.extend_from_slice(b"12:min intervali");
+        out.extend_from_slice(min_interval.to_string().as_bytes());
+        out.push(b'e');
+    }
 
     // "peers" <len>:<data>
     out.extend_from_slice(b"5:peers");

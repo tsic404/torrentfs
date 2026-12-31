@@ -542,12 +542,25 @@ impl TorrentHandle {
         result == 0
     }
 
-    /// Force an immediate tracker re-announce. After `replace_trackers`,
-    /// this tells libtorrent to contact the new tracker set right away
-    /// instead of waiting for the next scheduled announce interval.
+    /// Force a tracker re-announce. After `replace_trackers`, this tells
+    /// libtorrent to contact the new tracker set right away instead of waiting
+    /// for the next scheduled announce interval. It still honours the
+    /// tracker's minimum announce interval; a read-discovery probe that must
+    /// reach the tracker inside its window uses [`TorrentHandle::force_probe_reannounce`].
     pub fn force_reannounce(&self) -> bool {
         // SAFETY: `self.inner` is a valid handle.
         unsafe { libtorrent_sys::lt_torrent_handle_force_reannounce(self.inner) == 0 }
+    }
+
+    /// Force a read-discovery probe's tracker re-announce, bypassing the
+    /// tracker's minimum announce interval so the probe reaches the tracker
+    /// inside the read's discovery window. Non-probe callers (for example
+    /// publish-failure recovery) must keep using [`force_reannounce`].
+    ///
+    /// [`force_reannounce`]: TorrentHandle::force_reannounce
+    pub fn force_probe_reannounce(&self) -> bool {
+        // SAFETY: `self.inner` is a valid handle.
+        unsafe { libtorrent_sys::lt_torrent_handle_force_probe_reannounce(self.inner) == 0 }
     }
 
     /// Extract the current tracker list from the handle.

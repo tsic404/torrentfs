@@ -81,8 +81,8 @@ CI 入口与「选中 / 跳过 / 实跑」：
 | TC-read-07 | AC-15 | C-4.5 | `src/fuse/mod.rs::pending_tests::reinsert_same_range_after_resolve_creates_new_group`、`src/fuse/worker_pool.rs::concurrency_is_bounded_by_worker_count` | `tc_read_07.sh`（保留） |
 | TC-read-08 | AC-16 | C-4.5 | `src/fuse/worker_pool.rs::queue_is_bounded_with_backpressure`、`src/fuse/worker_pool.rs::submit_blocks_when_queue_full_and_resumes`、`src/fuse/mod.rs::pending_tests::insert_blocks_when_full_and_resumes_after_slot_frees` | `tc_read_08.sh`（保留） |
 | TC-read-05 | AC-17 | C-4.4 | `eng::read_stall_cause_separates_cache_from_swarm`、`eng::cache_stall_message_names_cache_cause_and_swarm_state`、`eng::no_seeder_hint_reports_live_counts` | `tc_read_05.sh`（保留） |
-| TC-read-09 | AC-18 | C-4.3 | `eng::sourceless_verdict_reannounces_once_per_half_window`、`eng::sourceless_verdict_lapses_one_window_after_the_probe`、`eng::cold_flight_reannounces_once_after_half_the_window` | `tc_read_09.sh`（保留） |
-| TC-read-10 | AC-19 | C-4.3 | 同上三条 | `tc_read_10.sh`（保留） |
+| TC-read-09 | AC-18 | C-4.3 | `eng::sourceless_verdict_reannounces_once_per_half_window`、`eng::sourceless_verdict_lapses_one_window_after_the_probe`、`eng::cold_flight_reannounces_once_per_quarter_of_the_window` | `tc_read_09.sh`（保留） |
+| TC-read-10 | AC-19 | C-4.3 | 同上三条 | `tc_read_10.sh`（保留）；行为命名模块 `empty_swarm_verdict_inheritance.rs`（见 `tests/acceptance/main.rs` 的 `NAMED_CARRIER_MODULES`） |
 | TC-rofs-01 | AC-20 | C-2.2 | `fs::data_namespace_create_mknod_mkdir_return_erofs`、`fs::data_namespace_write_returns_erofs`、`fs::data_namespace_unlink_rmdir_return_erofs`、`fs::data_namespace_setattr_returns_erofs` | `tc_rofs_01.sh`（acceptance-fuse-e2e） |
 | TC-rofs-02 | AC-21 | C-2.2 / C-3.3 | `fs::data_namespace_rename_returns_erofs`、`fs::data_namespace_rename__missing_source_still_returns_erofs`（新增） | `tc_rofs_02.sh`（保留） |
 | TC-rofs-03 | AC-22 | C-2.2 | `fs::stats_write_returns_eperm`、`fs::stats_unlink_returns_eperm`、`fs::root_and_stats_setattr_return_eperm` | `tc_rofs_03.sh`（保留） |

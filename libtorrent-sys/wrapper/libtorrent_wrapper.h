@@ -212,6 +212,12 @@ int lt_torrent_handle_replace_trackers(lt_torrent_handle_t handle, const char* t
 // handle.force_reannounce(). Returns 0 on success, -1 on error.
 int lt_torrent_handle_force_reannounce(lt_torrent_handle_t handle);
 
+// Force an immediate tracker re-announce for a read-discovery probe. Unlike
+// lt_torrent_handle_force_reannounce, this bypasses the tracker's minimum
+// announce interval so a cold read's probe reaches the tracker inside its
+// discovery window. Returns 0 on success, -1 on error.
+int lt_torrent_handle_force_probe_reannounce(lt_torrent_handle_t handle);
+
 // TSI-2277: Extract the current tracker list from a torrent_handle (the
 // live list, reflecting any prior replace_trackers calls). Same JSON format
 // as lt_torrent_info_trackers. Used by the tracker merge logic to get the

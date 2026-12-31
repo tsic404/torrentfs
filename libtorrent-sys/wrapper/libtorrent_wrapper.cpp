@@ -3885,6 +3885,26 @@ int lt_torrent_handle_force_reannounce(lt_torrent_handle_t handle) {
     LT_FFI_TAIL(nullptr, -1)
 }
 
+// The tracker min-interval defaults to 30s when a tracker omits it, so a
+// plain force_reannounce can wait out a read's whole discovery window. Only
+// the read-probe path may bypass it; publish-failure recovery keeps the
+// tracker's requested minimum interval.
+int lt_torrent_handle_force_probe_reannounce(lt_torrent_handle_t handle) {
+    if (!handle) return -1;
+
+    auto h = static_cast<lt::torrent_handle*>(handle);
+    if (!h->is_valid()) return -1;
+
+    try {
+        h->force_reannounce(0, lt::torrent_handle::ignore_min_interval
+            | lt::torrent_handle::high_priority);
+        return 0;
+    } catch (const std::exception&) {
+        return -1;
+    }
+    LT_FFI_TAIL(nullptr, -1)
+}
+
 // Clear a torrent-level error (for example a disk write error that libtorrent
 // turned into a stopped torrent) and resume it. The read path calls these when
 // it has to retry a piece whose publication failed: the failure must not leave

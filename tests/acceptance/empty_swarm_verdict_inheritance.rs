@@ -1,8 +1,11 @@
-//! Design acceptance case TC-read-10: a sourceless verdict speaks only for a
-//! swarm that is still empty — inside its lifetime a read fails at once with
-//! `ENODATA`, yet a seeder that comes online after the probe is still found and
-//! the same read then returns the complete file, digest-equal, without a remount
-//! (`docs/03-acceptance.md` §B AC-19; `docs/02-contracts.md` §C-4.3.6).
+//! Design acceptance case TC-read-10 (empty-swarm verdict inheritance): a
+//! sourceless verdict speaks only for a swarm that is still empty — inside its
+//! lifetime a read fails at once with `ENODATA`, yet a seeder that comes online
+//! after the probe is still found and the same read then returns the complete
+//! file, digest-equal, without a remount (`docs/03-acceptance.md` §B AC-19;
+//! `docs/02-contracts.md` §C-4.3.6). The module is named for the behavior it
+//! covers; the design id lives in [`TC_ID`] and the registry mapping in
+//! `main.rs` (`NAMED_CARRIER_MODULES`).
 //!
 //! One engine serves both halves, so "without a remount" holds by construction.
 
@@ -28,15 +31,14 @@ const READ_TIMEOUT_SECS: i64 = 20;
 const IMMEDIATE_BOUND: Duration = Duration::from_secs(DISCOVERY_SECS / 2);
 /// How long the late seeder may take to be found and deliver the file.
 ///
-/// libtorrent defers a forced announce to the tracker's `min interval` — 30 s
-/// when the tracker response omits it, which the local tracker does — so the
-/// verdict's half-window cadence cannot surface a new peer sooner than that.
-/// The AC bounds correctness (found, complete, digest-equal), not that latency;
-/// the budget covers one deferred announce plus the download.
+/// The verdict's half-window re-announce reaches the tracker at once, but the
+/// budget stays generous: the AC bounds correctness (found, complete,
+/// digest-equal), not that latency, and the tracker poll interval plus the
+/// download must fit inside it.
 const JOIN_BUDGET: Duration = Duration::from_secs(60);
 
 #[test]
-fn tc_read_10_a_seeder_joining_after_the_verdict_is_still_found() {
+fn a_seeder_joining_after_the_verdict_is_still_found() {
     let _slot = wave_slot();
     let _session_guard = acquire_session_lock();
 

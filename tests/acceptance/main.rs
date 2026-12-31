@@ -28,6 +28,7 @@
 
 mod common;
 mod deferred_read_l1_backfill;
+mod empty_swarm_verdict_inheritance;
 mod seed_peer;
 mod stats_support;
 mod test_tc_cache_01;
@@ -70,7 +71,6 @@ mod test_tc_read_06;
 mod test_tc_read_07;
 mod test_tc_read_08;
 mod test_tc_read_09;
-mod test_tc_read_10;
 mod test_tc_read_11;
 mod test_tc_recovery_01;
 mod test_tc_recovery_02;
@@ -90,7 +90,6 @@ mod test_tc_stats_07;
 mod test_tc_stats_08;
 mod weak_network_wait_budgets;
 mod wire_peer;
-
 
 /// The TC ids this suite carries: every id `docs/03-acceptance.md` fixes.
 /// Sorted; the validation test below pins the count so a design id cannot
@@ -223,7 +222,7 @@ pub const LANDED: &[&str] = &[
     test_tc_read_07::TC_ID,
     test_tc_read_08::TC_ID,
     test_tc_read_09::TC_ID,
-    test_tc_read_10::TC_ID,
+    empty_swarm_verdict_inheritance::TC_ID,
     test_tc_read_11::TC_ID,
     test_tc_recovery_01::TC_ID,
     test_tc_recovery_02::TC_ID,
@@ -282,6 +281,7 @@ pub const NAMED_CARRIER_SCRIPTS: &[(&str, &str)] =
 pub const NAMED_CARRIER_MODULES: &[(&str, &str)] = &[
     ("TC-cache-12", "deferred_read_l1_backfill.rs"),
     ("TC-config-10", "weak_network_wait_budgets.rs"),
+    ("TC-read-10", "empty_swarm_verdict_inheritance.rs"),
 ];
 
 /// Map a script-form TC id to its script filename: `TC-read-04` →
@@ -302,9 +302,7 @@ pub fn module_name(tc_id: &str) -> String {
 
 #[cfg(test)]
 mod registry_tests {
-    use super::{
-        module_name, script_name, LANDED, NAMED_CARRIER_SCRIPTS, SCRIPT_FORM, TC_IDS,
-    };
+    use super::{module_name, script_name, LANDED, NAMED_CARRIER_SCRIPTS, SCRIPT_FORM, TC_IDS};
 
     /// The registry must carry exactly the ids this suite knows about, in the
     /// frozen order-independent sense (set equality; order here is just the
