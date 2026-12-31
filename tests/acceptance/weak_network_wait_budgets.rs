@@ -449,12 +449,13 @@ fn late_seeder_needs_the_extended_discovery_window() {
     // Release this daemon (and its session lock) before the contrast window.
     drop(rig);
 
-    // Extended discovery window: the same seeder joins at 40 s, inside the
-    // 90 s discovery wait. The cold flight re-announces at its half-window
-    // (45 s), which is the first announce after the seeder joined, so the read
-    // discovers it and returns the correct source bytes.
+    // Extended discovery window: the frozen discovery-slow example (90 s read
+    // timeout, 60 s discovery wait). The same seeder joins at 40 s; the cold
+    // flight re-announces every quarter of its window (15/30/45 s), so the
+    // 45 s announce is the first one after the seeder joined and the read
+    // discovers it before the window ends.
     let (rig, torrent_bytes, content) = Rig::start(
-        &config_with_timeouts(90, 15, 90),
+        &config_with_timeouts(90, 15, 60),
         "weak-network-extended-join.torrent",
         |announce_url| create_single_piece_torrent(announce_url, "weak-network-extended-join"),
     );
@@ -628,6 +629,111 @@ fn late_first_piece_needs_the_extended_read_timeout() {
         seeder.pieces_served() >= 1,
         "the extended read-timeout seeder served no pieces\n{}",
         rig.daemon.output()
+    );
+}
+
+/// The frozen transfer-slow example (120 s read timeout, 30 s discovery wait):
+/// a seeder is already online when the read starts, but answers its first
+/// piece only at 45 s.  The read must leave the discovery window as soon as
+/// the cold flight learns the seeder's address and wait the piece out in the
+/// piece-wait phase — an expired 30 s discovery window must not settle it
+/// with `ENODATA`.
+#[test]
+fn present_seeder_with_slow_first_piece_waits_in_piece_wait() {
+    if let Some(blocker) = fuse_mount_blocker() {
+        eprintln!("SKIP {TC_ID}: this environment cannot mount FUSE ({blocker})");
+        return;
+    }
+
+    let (rig, torrent_bytes, content) = Rig::start(
+        &config_with_timeouts(120, 15, 30),
+        "weak-network-transfer-slow.torrent",
+        |announce_url| create_single_piece_torrent(announce_url, "weak-network-transfer-slow"),
+    );
+    let info = Arc::new(TorrentInfo::from_bytes(torrent_bytes).expect("parse torrent"));
+    let file = rig.projected_file("weak-network-transfer-slow.torrent", &info);
+    wait_for_persisted_projection(
+        &rig.mountpoint,
+        "weak-network-transfer-slow.torrent",
+        PROJECTION_TIMEOUT,
+    );
+    let info_hash = info.info_hash().expect("info hash");
+    let piece_len = info.piece_length() as usize;
+    let seeder = SeedPeer::start_delayed(
+        info_hash,
+        content.clone(),
+        piece_len,
+        &rig.tracker.announce_url(),
+        PeerDelays {
+            handshake: Duration::from_secs(0),
+            piece: Duration::from_secs(45),
+        },
+    );
+
+    // The read starts with the swarm still empty in the daemon's view: the
+    // cold flight has to announce to learn the seeder's address, then hand
+    // the wait over to the piece-wait phase for the 45 s piece.
+    let (outcome, elapsed) = read_timed(&file, Duration::from_secs(100));
+    eprintln!("[{TC_ID}] transfer-slow example: read returned after {elapsed:?}");
+    let served = outcome.unwrap_or_else(|e| {
+        panic!(
+            "the transfer-slow read failed: {e}\n{}",
+            rig.daemon.output()
+        )
+    });
+    assert_eq!(
+        served, content,
+        "the transfer-slow read returned the wrong bytes"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(40),
+        "the read did not wait for the delayed first piece (elapsed {elapsed:?})"
+    );
+    let output = rig.daemon.output();
+    assert!(
+        !output.contains("peer-discovery window"),
+        "the read settled in the discovery phase instead of waiting for the piece\n{output}"
+    );
+    assert!(
+        output.contains("swarm empty"),
+        "the read did not start with a discovery probe\n{output}"
+    );
+    // The switch into piece-wait must happen when the seeder appears, inside
+    // the 30 s discovery window — not at the deadline.  The daemon logs the
+    // transition with the peer-wait time it spent, so the assertion reads that
+    // positive event instead of inferring it from the final outcome.
+    let switch_line = output
+        .lines()
+        .find(|line| line.contains("peer discovered; entering piece-wait after "))
+        .unwrap_or_else(|| {
+            panic!(
+                "the read never left peer-wait for piece-wait while the seeder \
+                 was reachable inside the 30s discovery window\n{output}"
+            )
+        });
+    let switched_after: u64 = switch_line
+        .rsplit_once("entering piece-wait after ")
+        .and_then(|(_, rest)| rest.split('s').next())
+        .and_then(|secs| secs.trim().parse().ok())
+        .unwrap_or_else(|| panic!("unparseable piece-wait transition line: {switch_line}"));
+    assert!(
+        switched_after < 30,
+        "the read entered piece-wait after {switched_after}s, outside the 30s \
+         discovery window\n{output}"
+    );
+    assert!(
+        !output.contains("peer discovery window elapsed"),
+        "the read left peer-wait only at the 30s deadline instead of as soon \
+         as the seeder appeared\n{output}"
+    );
+    assert!(
+        elapsed > Duration::from_secs(30),
+        "the first piece arrived before the 30s discovery window ended, so the \
+         delayed-piece wait was not exercised (elapsed {elapsed:?})"
+    );
+    assert!(
+        seeder.pieces_served() >= 1,
+        "the delayed seeder served no pieces\n{output}"
     );
 }
 

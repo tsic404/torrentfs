@@ -1519,8 +1519,9 @@ enum ReadPhase {
 /// One cold-start flight per info_hash: the shared peer-discovery window for
 /// every read of that torrent that finds the swarm empty.
 ///
-/// The first such read starts the flight (a single `force_reannounce` plus one
-/// bounded window); concurrent reads of the same info_hash attach to it and
+/// The first such read starts the flight (an initial `force_reannounce`, then
+/// one re-announce per quarter of the window); concurrent reads of the same
+/// info_hash attach to it and
 /// observe the same outcome, so the probe and the "no seeder" decision are per
 /// torrent instead of per reader.  The flight retires when its window ends —
 /// either because a peer/seeder finally connected or because the probe
@@ -1533,8 +1534,8 @@ struct ColdFlight {
     started: Instant,
     /// When the probe gives up.
     deadline: Instant,
-    /// The mid-window re-announce already fired for this flight.
-    reannounced: bool,
+    /// Index of the last quarter-window re-announce slot already taken.
+    reannounce_slot: u32,
 }
 
 impl ColdFlight {
@@ -1542,7 +1543,7 @@ impl ColdFlight {
         Self {
             started: now,
             deadline: crate::domain::time::deadline_from(now, window),
-            reannounced: false,
+            reannounce_slot: 0,
         }
     }
 
@@ -1553,17 +1554,22 @@ impl ColdFlight {
         now >= self.deadline
     }
 
-    /// Whether the single mid-window re-announce is due and not yet taken.
-    /// Marks it taken, so concurrent attached reads cannot each re-announce.
+    /// Whether a quarter-window re-announce slot is due and not yet taken.
+    /// A late seeder may join at any point of the window, so the probe samples
+    /// the tracker repeatedly instead of once at the half-window mark.  Marks
+    /// the slot taken, so concurrent attached reads cannot each re-announce.
     fn take_reannounce(&mut self, now: Instant) -> bool {
-        if self.reannounced {
-            return false;
-        }
         let window = self.deadline.saturating_duration_since(self.started);
-        if now.saturating_duration_since(self.started) < window / 2 {
+        let step = window / 4;
+        if step.is_zero() {
             return false;
         }
-        self.reannounced = true;
+        let elapsed = now.saturating_duration_since(self.started);
+        let slot = (elapsed.as_nanos() / step.as_nanos()) as u32;
+        if slot <= self.reannounce_slot {
+            return false;
+        }
+        self.reannounce_slot = slot;
         true
     }
 }
@@ -1592,9 +1598,9 @@ struct SourcelessSwarm {
     /// reports the same elapsed window a fresh probe would have reported.
     elapsed: Duration,
     /// Instant of the last announce this verdict drove.  It starts at the
-    /// probe's end — the probe announced at its own half-window mark and then
-    /// waited the rest out — so the first inherited read re-announces only a
-    /// half-window later.
+    /// probe's end — the probe already re-announced on its own cadence and
+    /// then waited the rest out — so the first inherited read re-announces
+    /// only a half-window later.
     last_announce: Instant,
 }
 
@@ -2854,9 +2860,9 @@ impl EngineState {
                 // after the probe be found by a later read.
                 if is_reannounce_due {
                     if let Some(handle) = self.handles.get(&read.info_hash) {
-                        if !handle.force_reannounce() {
+                        if !handle.force_probe_reannounce() {
                             tracing::debug!(
-                                "read_file_range {}: force_reannounce rejected (non-fatal)",
+                                "read_file_range {}: probe re-announce rejected (non-fatal)",
                                 read.info_hash
                             );
                         }
@@ -3006,9 +3012,9 @@ impl EngineState {
             // concurrent reader attaching below must not re-announce — the
             // flight already covers discovery for the whole torrent.
             if let Some(handle) = self.handles.get(&read.info_hash) {
-                if !handle.force_reannounce() {
+                if !handle.force_probe_reannounce() {
                     tracing::debug!(
-                        "read_file_range {}: force_reannounce rejected (non-fatal)",
+                        "read_file_range {}: probe re-announce rejected (non-fatal)",
                         read.info_hash
                     );
                 }
@@ -3514,6 +3520,12 @@ impl EngineState {
                 // A peer or seed arrived inside the window, so no verdict.
                 self.sourceless.remove(&read.info_hash);
             }
+            tracing::info!(
+                "read_file_range {}: peer discovery window elapsed; entering \
+                 piece-wait after {}s",
+                read.info_hash,
+                read.peer_wait_elapsed.as_secs()
+            );
             self.enter_piece_wait(read);
             return None;
         }
@@ -3533,6 +3545,12 @@ impl EngineState {
                     self.sourceless.remove(&read.info_hash);
                     read.peer_wait_elapsed =
                         Instant::now().saturating_duration_since(read.phase_start);
+                    tracing::info!(
+                        "read_file_range {}: peer discovered; entering \
+                         piece-wait after {}s",
+                        read.info_hash,
+                        read.peer_wait_elapsed.as_secs()
+                    );
                     self.enter_piece_wait(read);
                     return None;
                 }
@@ -3547,10 +3565,10 @@ impl EngineState {
             None => return Some(Err(Self::missing())),
         }
 
-        // Half the peer-wait budget gone and still nobody connected — force one
-        // more announce before the piece deadline path takes over.  The flight
-        // owns that re-announce, so the reads sharing it produce one, not one
-        // each.
+        // Nobody connected yet — re-announce on the flight's quarter-window
+        // cadence so a seeder that came online mid-window is still discovered.
+        // The flight owns the re-announce, so the reads sharing it produce
+        // one, not one each.
         let due = self
             .cold_flights
             .get_mut(&read.info_hash)
@@ -3558,7 +3576,7 @@ impl EngineState {
             .unwrap_or(false);
         if due {
             if let Some(handle) = self.handles.get(&read.info_hash) {
-                handle.force_reannounce();
+                handle.force_probe_reannounce();
             }
         }
         None
@@ -4665,27 +4683,38 @@ mod tests {
         assert!(flight.is_expired(start + window * 2));
     }
 
-    /// The mid-window re-announce belongs to the flight, not the reader: it
-    /// fires once, after half the window, however many readers are attached.
-    /// Pre-fix each parked read carried its own flag, so N concurrent cold
-    /// readers produced N re-announces on one torrent.
+    /// The re-announce cadence belongs to the flight, not the reader: it fires
+    /// once per quarter of the window, however many readers are attached, and
+    /// never twice inside one quarter.
     #[test]
-    fn cold_flight_reannounces_once_after_half_the_window() {
+    fn cold_flight_reannounces_once_per_quarter_of_the_window() {
         let start = Instant::now();
         let window = Duration::from_secs(10);
         let mut flight = ColdFlight::new(start, window);
 
         assert!(
-            !flight.take_reannounce(start + Duration::from_secs(4)),
-            "re-announce must not fire before half the window elapsed"
+            !flight.take_reannounce(start + Duration::from_millis(2499)),
+            "no re-announce before the first quarter elapsed"
+        );
+        assert!(
+            flight.take_reannounce(start + Duration::from_millis(2500)),
+            "first quarter re-announce fires at the quarter mark"
+        );
+        assert!(
+            !flight.take_reannounce(start + Duration::from_millis(4900)),
+            "a second poll inside the same quarter must not announce"
         );
         assert!(
             flight.take_reannounce(start + Duration::from_secs(5)),
-            "re-announce must fire once half the window elapsed"
+            "second quarter fires at its mark"
         );
         assert!(
-            !flight.take_reannounce(start + Duration::from_secs(9)),
-            "a second attached reader must not re-announce again"
+            !flight.take_reannounce(start + Duration::from_millis(7400)),
+            "no announce inside the third quarter before its mark"
+        );
+        assert!(
+            flight.take_reannounce(start + Duration::from_millis(7500)),
+            "third quarter fires at its mark"
         );
     }
 
@@ -4709,8 +4738,8 @@ mod tests {
         assert!(!verdict.is_live(at + Duration::from_secs(60)));
     }
 
-    /// The verdict's re-announce cadence matches the probe's own: one announce
-    /// per half-window, repeated for as long as the verdict lives — the reads
+    /// The verdict's re-announce cadence is capped at one announce per
+    /// half-window, repeated for as long as the verdict lives — the reads
     /// inheriting it do not wait, so nothing else drives discovery, and a
     /// seeder that joined after the probe must still be found.  A burst of
     /// chunk reads inside one half-window must not each announce.
@@ -4722,7 +4751,7 @@ mod tests {
 
         assert!(
             !verdict.take_reannounce(at),
-            "the probe announced at its own half-window mark, so an inheriting \
+            "the probe already announced on its own cadence, so an inheriting \
              read must not announce immediately after it"
         );
         assert!(!verdict.take_reannounce(at + Duration::from_secs(4)));
