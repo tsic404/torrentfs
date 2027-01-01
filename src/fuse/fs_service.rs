@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -36,8 +36,9 @@ use super::fs_types::{
     Attr, Created, DirEntry, Entry, FileKind, OpenMode, OpenOutcome, ReadOutcome, StatsKind,
 };
 use super::inodes::{
-    DataInode, InodeData, InodeManager, DATA_DIR_INO_BASE, DATA_INO, DATA_TORRENT_INO_BASE,
-    INVALID_INO, MAX_TORRENT_SIZE, METADATA_INO, NEXT_FH, NEXT_INO, ROOT_INO, STATS_INO,
+    DataInode, InodeData, InodeManager, NamespaceRevision, DATA_DIR_INO_BASE, DATA_INO,
+    DATA_TORRENT_INO_BASE, INVALID_INO, MAX_TORRENT_SIZE, METADATA_INO, NEXT_FH, NEXT_INO,
+    ROOT_INO, STATS_INO,
 };
 #[cfg(test)]
 use super::inodes::{DATA_FILE_INO_BASE, SOURCE_PATH_DIR_INO_BASE};
@@ -202,6 +203,195 @@ struct MetadataIndex {
     by_name: HashMap<u64, HashMap<String, u64>>,
 }
 
+/// Metadata-namespace caches and identities that must stay coherent with
+/// `inode_mgr.inodes`.
+///
+/// The inode table stays on `InodeManager`, but the cached index, the
+/// pending-torrent index cache, the projection eviction queue and the read
+/// identities all describe that table. The table's write interface
+/// (`InodeTable`) advances the shared [`NamespaceRevision`] held here on
+/// every mutation, so the caches below rebuild on the next access no matter
+/// which operation wrote the table; [`Self::invalidate`] covers the remaining
+/// namespace inputs that live outside the table ([`FsService::open_rejected`]).
+struct NamespaceState {
+    /// `(source_path, filename)` keys whose background persist has landed and
+    /// whose cached `data/` projection therefore has to be evicted.
+    ///
+    /// A background thread cannot touch the inode tables (FUSE dispatch is
+    /// single-threaded), so it queues the key here and the dispatch side drains
+    /// the queue before answering the next request. See
+    /// [`FsService::drain_projection_evictions`].
+    pending_projection_evictions: Arc<Mutex<Vec<(String, String)>>>,
+    /// Snapshot of the metadata-namespace inode table: children per parent in
+    /// inode order (the order readdir offsets are assigned in) plus a
+    /// name->inode map. Rebuilt only when the table changed, so name
+    /// resolution and directory paging never scan the whole table per request
+    /// (C-11.6 / F2).
+    metadata_index: Option<MetadataIndex>,
+    /// Revision of the metadata inode table shared with `InodeTable`. A
+    /// cached [`MetadataIndex`] whose generation differs is rebuilt before
+    /// use, so it can never outlive its snapshot.
+    revision: NamespaceRevision,
+    /// Read identity per live data-file inode (see [`FileIdentity`]).
+    ///
+    /// Filled by `lookup`/`readdir` from the identities the write and
+    /// projection already prepared for the source, so a read of an open file
+    /// never resolves identity from the database — evicting the prepared
+    /// source cache cannot turn a read into a whole-table load. Entries live
+    /// exactly as long as the inode they describe.
+    read_identities: HashMap<u64, Arc<FileIdentity>>,
+    /// Built pending-torrent lookups, invalidated whenever metadata content or
+    /// inode structure changes (see [`PendingIndexCache`]).
+    pending_index_cache: Arc<Mutex<PendingIndexCache>>,
+    /// Table revision [`Self::pending_index_cache`] last dropped the pending
+    /// cache at. Table writes advance the revision directly, so the check
+    /// happens lazily when the cache is handed out.
+    pending_index_generation: AtomicU64,
+}
+
+impl NamespaceState {
+    fn new(revision: NamespaceRevision) -> Self {
+        Self {
+            pending_projection_evictions: Arc::new(Mutex::new(Vec::new())),
+            metadata_index: None,
+            pending_index_generation: AtomicU64::new(revision.current()),
+            revision,
+            read_identities: HashMap::new(),
+            pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
+        }
+    }
+
+    /// Mark the cached metadata index and pending-torrent lookups stale.
+    /// Table writes already advance the shared revision; this covers namespace
+    /// changes that are not table writes (a rejected inode entering or leaving
+    /// `open_rejected`).
+    fn invalidate(&mut self) {
+        self.revision.bump();
+        self.invalidate_pending_index();
+    }
+
+    /// Drop every built pending-torrent index. A pending `.torrent` can be
+    /// rewritten while its persist is in flight, so any structural or content
+    /// change must not leave a lookup serving the old tree.
+    fn invalidate_pending_index(&mut self) {
+        if let Ok(mut cache) = self.pending_index_cache.lock() {
+            cache.invalidate();
+            self.pending_index_generation
+                .store(self.revision.current(), Ordering::SeqCst);
+        }
+    }
+
+    fn pending_index_cache(&self) -> &Arc<Mutex<PendingIndexCache>> {
+        let current = self.revision.current();
+        if self.pending_index_generation.load(Ordering::SeqCst) != current {
+            if let Ok(mut cache) = self.pending_index_cache.lock() {
+                cache.invalidate();
+                self.pending_index_generation
+                    .store(current, Ordering::SeqCst);
+            }
+        }
+        &self.pending_index_cache
+    }
+
+    fn projection_eviction_queue(&self) -> Arc<Mutex<Vec<(String, String)>>> {
+        Arc::clone(&self.pending_projection_evictions)
+    }
+
+    #[cfg(test)]
+    fn queue_projection_eviction(&self, key: (String, String)) {
+        if let Ok(mut guard) = self.pending_projection_evictions.lock() {
+            guard.push(key);
+        }
+    }
+
+    fn take_projection_evictions(&mut self) -> Vec<(String, String)> {
+        match self.pending_projection_evictions.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(e) => {
+                error!("Mutex poisoned in drain_projection_evictions(): {}", e);
+                Vec::new()
+            }
+        }
+    }
+
+    fn read_identity(&self, ino: u64) -> Option<Arc<FileIdentity>> {
+        self.read_identities.get(&ino).cloned()
+    }
+
+    fn has_read_identity(&self, ino: u64) -> bool {
+        self.read_identities.contains_key(&ino)
+    }
+
+    fn bind_read_identity(&mut self, ino: u64, identity: Arc<FileIdentity>) {
+        self.read_identities.insert(ino, identity);
+    }
+
+    fn retain_read_identities(&mut self, live_inodes: &HashMap<u64, DataInode>) {
+        self.read_identities
+            .retain(|ino, _| live_inodes.contains_key(ino));
+    }
+
+    /// The metadata-namespace child index, rebuilt when the inode table
+    /// changed since the snapshot was taken.
+    fn metadata_index(
+        &mut self,
+        inodes: &HashMap<u64, InodeData>,
+        open_rejected: &HashSet<u64>,
+    ) -> &MetadataIndex {
+        let revision = self.revision.current();
+        let stale = match &self.metadata_index {
+            Some(index) => index.generation != revision || index.inode_count != inodes.len(),
+            None => true,
+        };
+        if stale {
+            let mut by_parent: HashMap<u64, Vec<(u64, FileKind, String)>> = HashMap::new();
+            let mut by_name: HashMap<u64, HashMap<String, u64>> = HashMap::new();
+            for (ino, data) in inodes {
+                // A rejection deferred by an open rewrite is not in the
+                // namespace: only that handle still names the inode.
+                if open_rejected.contains(ino) {
+                    continue;
+                }
+                let (parent, name, kind) = match data {
+                    InodeData::Directory { parent, name } if !name.is_empty() => {
+                        (*parent, name, FileKind::Directory)
+                    }
+                    InodeData::File {
+                        parent,
+                        name,
+                        unlinked,
+                        ..
+                    } if !*unlinked => (*parent, name, FileKind::RegularFile),
+                    // Root ("") and unlinked-but-open files are invisible.
+                    _ => continue,
+                };
+                by_parent
+                    .entry(parent)
+                    .or_default()
+                    .push((*ino, kind, name.clone()));
+                by_name
+                    .entry(parent)
+                    .or_default()
+                    .insert(name.clone(), *ino);
+            }
+            // Entry order fixes the paging offsets, so it must not depend on
+            // the map's iteration order.
+            for children in by_parent.values_mut() {
+                children.sort_unstable_by_key(|(ino, ..)| *ino);
+            }
+            self.metadata_index = Some(MetadataIndex {
+                generation: revision,
+                inode_count: inodes.len(),
+                by_parent,
+                by_name,
+            });
+        }
+        self.metadata_index
+            .as_ref()
+            .expect("metadata index was just built")
+    }
+}
+
 /// Entries kept in the L3 (parsed metadata) cache. The contract only requires
 /// a bound (C-4.1.3), so the size is ours to choose: matching
 /// `MAX_PREPARED_SOURCES` keeps every source row the read path can be serving
@@ -277,32 +467,11 @@ pub struct FsService {
     /// most recent `data/` listing, so the kernel's per-page `readdir` calls do
     /// not each rebuild it. See [`DataReaddirCache`].
     data_readdir_cache: Option<DataReaddirCache>,
-    /// `(source_path, filename)` keys whose background persist has landed and
-    /// whose cached `data/` projection therefore has to be evicted.
-    ///
-    /// A background thread cannot touch the inode tables (FUSE dispatch is
-    /// single-threaded), so it queues the key here and the dispatch side drains
-    /// the queue before answering the next request. See
-    /// [`FsService::drain_projection_evictions`].
-    pending_projection_evictions: Arc<Mutex<Vec<(String, String)>>>,
-    /// Snapshot of the metadata-namespace inode table: children per parent in
-    /// inode order (the order readdir offsets are assigned in) plus a
-    /// name->inode map. Rebuilt only when the table changed, so name
-    /// resolution and directory paging never scan the whole table per request
-    /// (C-11.6 / F2).
-    metadata_index: Option<MetadataIndex>,
-    /// Bumped by every operation that can change the metadata inode table.
-    /// A cached [`MetadataIndex`] whose generation differs is rebuilt before
-    /// use, so it can never outlive its snapshot.
-    metadata_generation: u64,
-    /// Read identity per live data-file inode (see [`FileIdentity`]).
-    ///
-    /// Filled by `lookup`/`readdir` from the identities the write and
-    /// projection already prepared for the source, so a read of an open file
-    /// never resolves identity from the database — evicting the prepared
-    /// source cache cannot turn a read into a whole-table load. Entries live
-    /// exactly as long as the inode they describe.
-    read_identities: HashMap<u64, Arc<FileIdentity>>,
+    /// Metadata-namespace caches and identities kept coherent with
+    /// `inode_mgr.inodes`: every table write advances the revision held by
+    /// [`NamespaceState`], and `open_rejected` changes go through its
+    /// invalidate.
+    namespace: NamespaceState,
     /// Source row ids whose in-flight reads must be resolved with `EIO`
     /// because the row was removed or repointed, paired with the landed
     /// content id (`None` for a removal) that superseded them (C-4.5.3).
@@ -327,9 +496,6 @@ pub struct FsService {
     /// (zero-copy once the thread is done) when the inode's own buffer is
     /// empty.
     buffered_torrents: HashMap<u64, Arc<Vec<u8>>>,
-    /// Built pending-torrent lookups, invalidated whenever metadata content or
-    /// inode structure changes (see [`PendingIndexCache`]).
-    pending_index_cache: Arc<Mutex<PendingIndexCache>>,
     /// Rejected `.torrent` writes a same-name retry may still name through the
     /// kernel's cached dentry, oldest first (see
     /// [`Self::restore_rejected_metadata`]).
@@ -520,31 +686,8 @@ impl FsService {
     /// thread owns that (see `release`), because a notification from this
     /// context would take the lock the in-flight lookup already holds.
     fn drain_projection_evictions(&mut self) {
-        let queued = match self.pending_projection_evictions.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(e) => {
-                error!("Mutex poisoned in drain_projection_evictions(): {}", e);
-                return;
-            }
-        };
-        for (source_path, filename) in queued {
+        for (source_path, filename) in self.namespace.take_projection_evictions() {
             self.evict_projection(&source_path, &filename);
-        }
-    }
-
-    /// Mark the cached metadata index stale. Called by every operation that
-    /// can add, remove, rename, or retire a metadata-namespace inode.
-    fn touch_metadata_index(&mut self) {
-        self.metadata_generation = self.metadata_generation.wrapping_add(1);
-        self.invalidate_pending_index();
-    }
-
-    /// Drop every built pending-torrent index. A pending `.torrent` can be
-    /// rewritten while its persist is in flight, so any structural or content
-    /// change must not leave a lookup serving the old tree.
-    fn invalidate_pending_index(&mut self) {
-        if let Ok(mut cache) = self.pending_index_cache.lock() {
-            cache.invalidate();
         }
     }
 
@@ -560,7 +703,7 @@ impl FsService {
 
     /// Read identity captured for a live data-file inode.
     pub(crate) fn read_identity(&self, ino: u64) -> Option<Arc<FileIdentity>> {
-        self.read_identities.get(&ino).cloned()
+        self.namespace.read_identity(ino)
     }
 
     /// Bind the identity prepared for `ino`'s file to the inode.
@@ -570,7 +713,7 @@ impl FsService {
     /// the read then fails with `EIO` rather than materializing the new
     /// content's file table under an old inode.
     fn cache_read_identity(&mut self, ino: u64) {
-        if self.read_identities.contains_key(&ino) {
+        if self.namespace.has_read_identity(ino) {
             return;
         }
         let (source_id, file_id) = match self.inode_mgr.data_inodes.get(&ino) {
@@ -585,15 +728,15 @@ impl FsService {
             return;
         };
         if let Some(identity) = ts.prepared_file_identity(source_id, file_id) {
-            self.read_identities.insert(ino, identity);
+            self.namespace.bind_read_identity(ino, identity);
         }
     }
 
     /// Drop identities whose inode no longer exists. Called after the
     /// projection removes data inodes so the map tracks inode lifetime.
     fn retain_live_read_identities(&mut self) {
-        let live = &self.inode_mgr.data_inodes;
-        self.read_identities.retain(|ino, _| live.contains_key(ino));
+        self.namespace
+            .retain_read_identities(&self.inode_mgr.data_inodes);
     }
 
     /// Publish the content pointer a write just landed and settle every
@@ -741,59 +884,8 @@ impl FsService {
     /// The metadata-namespace child index, rebuilt when the inode table
     /// changed since the snapshot was taken.
     fn metadata_index(&mut self) -> &MetadataIndex {
-        let stale = match &self.metadata_index {
-            Some(index) => {
-                index.generation != self.metadata_generation
-                    || index.inode_count != self.inode_mgr.inodes.len()
-            }
-            None => true,
-        };
-        if stale {
-            let mut by_parent: HashMap<u64, Vec<(u64, FileKind, String)>> = HashMap::new();
-            let mut by_name: HashMap<u64, HashMap<String, u64>> = HashMap::new();
-            for (ino, data) in &self.inode_mgr.inodes {
-                // A rejection deferred by an open rewrite is not in the
-                // namespace: only that handle still names the inode.
-                if self.open_rejected.contains(ino) {
-                    continue;
-                }
-                let (parent, name, kind) = match data {
-                    InodeData::Directory { parent, name } if !name.is_empty() => {
-                        (*parent, name, FileKind::Directory)
-                    }
-                    InodeData::File {
-                        parent,
-                        name,
-                        unlinked,
-                        ..
-                    } if !*unlinked => (*parent, name, FileKind::RegularFile),
-                    // Root ("") and unlinked-but-open files are invisible.
-                    _ => continue,
-                };
-                by_parent
-                    .entry(parent)
-                    .or_default()
-                    .push((*ino, kind, name.clone()));
-                by_name
-                    .entry(parent)
-                    .or_default()
-                    .insert(name.clone(), *ino);
-            }
-            // Entry order fixes the paging offsets, so it must not depend on
-            // the map's iteration order.
-            for children in by_parent.values_mut() {
-                children.sort_unstable_by_key(|(ino, ..)| *ino);
-            }
-            self.metadata_index = Some(MetadataIndex {
-                generation: self.metadata_generation,
-                inode_count: self.inode_mgr.inodes.len(),
-                by_parent,
-                by_name,
-            });
-        }
-        self.metadata_index
-            .as_ref()
-            .expect("metadata index was just built")
+        self.namespace
+            .metadata_index(&self.inode_mgr.inodes, &self.open_rejected)
     }
 
     /// Whether a live metadata inode other than `ino` already owns
@@ -874,8 +966,10 @@ impl FsService {
             .listen_interfaces
             .clone()
             .unwrap_or_else(|| "0.0.0.0:6881".to_string());
+        let inode_mgr = InodeManager::new(creation_time);
+        let namespace = NamespaceState::new(inode_mgr.inodes.revision());
         Self {
-            inode_mgr: InodeManager::new(creation_time),
+            inode_mgr,
             db: None,
             processing_torrents_cv: Arc::new(Condvar::new()),
             torrent_service: None,
@@ -888,17 +982,13 @@ impl FsService {
             metrics,
             notifier: Arc::new(OnceLock::new()),
             data_readdir_cache: None,
-            pending_projection_evictions: Arc::new(Mutex::new(Vec::new())),
-            metadata_index: None,
-            metadata_generation: 0,
-            read_identities: HashMap::new(),
+            namespace,
             cancelled_reads: Arc::new(Mutex::new(Vec::new())),
             content_versions: Arc::new(Mutex::new(HashMap::new())),
             read_cancel_sink: Arc::new(OnceLock::new()),
             buffered_torrents: HashMap::new(),
             open_rejected: HashSet::new(),
             rejected_metadata: Vec::new(),
-            pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
         }
     }
 
@@ -1108,7 +1198,7 @@ impl FsService {
                     &mut self.inode_mgr,
                     db,
                     &self.processing_torrents,
-                    &self.pending_index_cache,
+                    self.namespace.pending_index_cache(),
                     &self.buffered_torrents,
                     parent,
                     name,
@@ -1250,7 +1340,7 @@ impl FsService {
                 // A truncate on a `metadata/` `.torrent` buffer (the
                 // `O_TRUNC` overwrite path). Only a `File` inode carries
                 // resizable data; a directory has no size to set.
-                self.invalidate_pending_index();
+                self.namespace.invalidate_pending_index();
                 self.adopt_buffered_torrent(ino);
                 return match self.inode_mgr.inodes.get_mut(&ino) {
                     Some(InodeData::File { data, name, .. }) => {
@@ -1329,7 +1419,7 @@ impl FsService {
                     &mut self.inode_mgr,
                     db,
                     &self.processing_torrents,
-                    &self.pending_index_cache,
+                    self.namespace.pending_index_cache(),
                     &self.buffered_torrents,
                     ino,
                 ) {
@@ -1558,7 +1648,7 @@ impl FsService {
             _ => false,
         };
         if cleared {
-            self.invalidate_pending_index();
+            self.namespace.invalidate_pending_index();
         }
         let outcome = self.open(ino)?;
         // M-1: a successful truncating reopen replaces the active round with
@@ -1633,7 +1723,7 @@ impl FsService {
             },
         );
         self.open_rejected.insert(ino);
-        self.touch_metadata_index();
+        self.namespace.invalidate();
     }
 
     /// Drop a rejected `.torrent` from the metadata namespace.
@@ -1652,7 +1742,7 @@ impl FsService {
                 self.restore_buffered_file(ino, data);
             }
             self.open_rejected.insert(ino);
-            self.touch_metadata_index();
+            self.namespace.invalidate();
             return;
         }
         self.open_rejected.remove(&ino);
@@ -1683,7 +1773,6 @@ impl FsService {
     // ── Metadata namespace (.torrent lifecycle) ─────────────────────────────
 
     pub fn mknod(&mut self, parent: u64, name: &str) -> FsResult<Entry> {
-        self.touch_metadata_index();
         if InodeManager::is_data_namespace(parent) {
             return Err(FsError::ReadOnlyFileSystem);
         }
@@ -1723,7 +1812,6 @@ impl FsService {
     }
 
     pub fn create(&mut self, parent: u64, name: &str) -> FsResult<Created> {
-        self.touch_metadata_index();
         if InodeManager::is_data_namespace(parent) {
             return Err(FsError::ReadOnlyFileSystem);
         }
@@ -1790,7 +1878,7 @@ impl FsService {
         // A re-opened `.torrent` whose previous close handed its bytes to the
         // persist thread starts from that shared buffer, moved back if the
         // thread is done (zero-copy), so a partial rewrite keeps the old bytes.
-        self.invalidate_pending_index();
+        self.namespace.invalidate_pending_index();
         self.adopt_buffered_torrent(ino);
 
         let written = match self.inode_mgr.inodes.get_mut(&ino) {
@@ -1967,7 +2055,6 @@ impl FsService {
         fh: u64,
         pending_timeout: Duration,
     ) -> FsResult<()> {
-        self.touch_metadata_index();
         if let Some(ino) = self.inode_mgr.open_files.remove(&fh) {
             // the file handle is now closed. If the inode was
             // unlinked while still open, this `release` is the "last close"
@@ -1998,7 +2085,7 @@ impl FsService {
                     self.open_rejected.remove(&ino);
                     self.inode_mgr.inodes.remove(&ino);
                     self.buffered_torrents.remove(&ino);
-                    self.touch_metadata_index();
+                    self.namespace.invalidate();
                 }
                 return Ok(());
             }
@@ -2053,7 +2140,7 @@ impl FsService {
                     self.restore_buffered_file(ino, data);
                 }
                 self.open_rejected.insert(ino);
-                self.touch_metadata_index();
+                self.namespace.invalidate();
                 warn!(
                     "Torrent {} now belongs to another inode; keeping this one for its readers",
                     name
@@ -2063,7 +2150,7 @@ impl FsService {
             self.open_rejected.remove(&ino);
             self.inode_mgr.inodes.remove(&ino);
             self.buffered_torrents.remove(&ino);
-            self.touch_metadata_index();
+            self.namespace.invalidate();
             warn!(
                 "Torrent {} now belongs to another inode; dropping the retry's content",
                 name
@@ -2139,7 +2226,7 @@ impl FsService {
         // namespace until its last handle closed; the close is now
         // valid, so the name reappears with this content.
         if self.open_rejected.remove(&ino) {
-            self.touch_metadata_index();
+            self.namespace.invalidate();
         }
 
         // An overwrite whose close lands while the previous
@@ -2191,7 +2278,7 @@ impl FsService {
             let processing = self.processing_torrents.clone();
             let processing_cv = self.processing_torrents_cv.clone();
             let persist_errors = self.persist_errors.clone();
-            let evictions = self.pending_projection_evictions.clone();
+            let evictions = self.namespace.projection_eviction_queue();
             let versions = self.content_versions.clone();
             let cancel_sink = self.read_cancel_sink.clone();
             let cancelled = self.cancelled_reads.clone();
@@ -2415,7 +2502,6 @@ impl FsService {
     }
 
     pub fn mkdir(&mut self, parent: u64, name: &str) -> FsResult<Attr> {
-        self.touch_metadata_index();
         if InodeManager::is_data_namespace(parent) {
             return Err(FsError::ReadOnlyFileSystem);
         }
@@ -2465,7 +2551,6 @@ impl FsService {
     }
 
     pub fn rmdir(&mut self, parent: u64, name: &str) -> FsResult<()> {
-        self.touch_metadata_index();
         if InodeManager::is_data_namespace(parent) {
             return Err(FsError::ReadOnlyFileSystem);
         }
@@ -2568,7 +2653,6 @@ impl FsService {
         name: &str,
         pending_timeout: Duration,
     ) -> FsResult<Option<i64>> {
-        self.touch_metadata_index();
         let mut removed_id = None;
 
         // `.stats` is a reserved virtual filename whose files have
@@ -2661,10 +2745,6 @@ impl FsService {
                     info!("Deleted file '{}' (no database)", filename);
                 }
 
-                // The inode survives an unlink while a handle is open, so its
-                // count is unchanged: invalidate the metadata index explicitly
-                // or `readdir` keeps serving the now-unlinked name.
-                self.touch_metadata_index();
                 Ok(removed_id)
             }
             Some(InodeData::Directory { .. }) => Err(FsError::IsDirectory),
@@ -2693,7 +2773,6 @@ impl FsService {
         newname: &str,
         pending_timeout: Duration,
     ) -> FsResult<()> {
-        self.touch_metadata_index();
         // data/ is a read-only namespace — renames into or out
         // of it must return `EROFS`, not `ENOENT` or `EPERM`. Check this
         // before parent existence: an inode number in the data range is
@@ -2837,10 +2916,6 @@ impl FsService {
             let (dir_parent, dir_name) = Self::split_data_dir_parent(&old_source_path);
             self.inval_data_entry(dir_parent, &dir_name);
 
-            // Renaming reuses the same inode, so the index's inode count does
-            // not change: invalidate explicitly or `readdir`/`lookup` keep
-            // resolving the old name.
-            self.touch_metadata_index();
             Ok(())
         } else {
             // --- File rename ---
@@ -3026,9 +3101,6 @@ impl FsService {
                 }
                 info!("Renamed file '{}' to '{}' (no database)", old_name, newname);
             }
-            // Same reason as the directory branch: the moved inode keeps its
-            // count, so a cached index would still list it under the old name.
-            self.touch_metadata_index();
             Ok(())
         }
     }

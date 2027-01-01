@@ -113,8 +113,10 @@ fn service_with_torrent(torrent_bytes: &[u8]) -> (FsService, String, i64, Arc<Me
     let metrics = Arc::new(Metrics::new());
     let torrent_service = TorrentService::new(db_arc.clone(), None);
     let content_versions = torrent_service.content_versions();
+    let inode_mgr = InodeManager::new(Duration::from_secs(0));
+    let namespace = NamespaceState::new(inode_mgr.inodes.revision());
     let svc = FsService {
-        inode_mgr: InodeManager::new(Duration::from_secs(0)),
+        inode_mgr,
         db: Some(db_arc.clone()),
         torrent_service: Some(torrent_service),
         processing_torrents: Arc::new(Mutex::new(HashMap::new())),
@@ -127,17 +129,13 @@ fn service_with_torrent(torrent_bytes: &[u8]) -> (FsService, String, i64, Arc<Me
         metrics: metrics.clone(),
         notifier: Arc::new(OnceLock::new()),
         data_readdir_cache: None,
-        pending_projection_evictions: Arc::new(Mutex::new(Vec::new())),
-        metadata_index: None,
-        metadata_generation: 0,
-        read_identities: HashMap::new(),
+        namespace,
         cancelled_reads: Arc::new(Mutex::new(Vec::new())),
         content_versions,
         read_cancel_sink: Arc::new(OnceLock::new()),
         buffered_torrents: HashMap::new(),
         open_rejected: HashSet::new(),
         rejected_metadata: Vec::new(),
-        pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
     };
     (svc, info_hash, torrent_id, metrics)
 }
@@ -370,8 +368,10 @@ fn unwritable_cache_dir_yields_no_download_service() {
 /// `EROFS` (`ReadOnlyFileSystem`), not `ENOENT` or `EACCES`.
 fn bare_service() -> FsService {
     let metrics = Arc::new(Metrics::new());
+    let inode_mgr = InodeManager::new(Duration::from_secs(0));
+    let namespace = NamespaceState::new(inode_mgr.inodes.revision());
     FsService {
-        inode_mgr: InodeManager::new(Duration::from_secs(0)),
+        inode_mgr,
         db: None,
         processing_torrents_cv: Arc::new(Condvar::new()),
         torrent_service: None,
@@ -384,17 +384,13 @@ fn bare_service() -> FsService {
         metrics,
         notifier: Arc::new(OnceLock::new()),
         data_readdir_cache: None,
-        pending_projection_evictions: Arc::new(Mutex::new(Vec::new())),
-        metadata_index: None,
-        metadata_generation: 0,
-        read_identities: HashMap::new(),
+        namespace,
         cancelled_reads: Arc::new(Mutex::new(Vec::new())),
         content_versions: Arc::new(Mutex::new(HashMap::new())),
         read_cancel_sink: Arc::new(OnceLock::new()),
         buffered_torrents: HashMap::new(),
         open_rejected: HashSet::new(),
         rejected_metadata: Vec::new(),
-        pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
     }
 }
 
@@ -917,7 +913,7 @@ fn data_read__returns_exact_bytes_for_head_middle_and_clipped_tail() {
             torrent_filename: String::new(),
         },
     );
-    svc.read_identities.insert(ino, test_identity(0, 1));
+    svc.namespace.bind_read_identity(ino, test_identity(0, 1));
     {
         let mut cache = svc.torrent_data_cache.lock().unwrap();
         cache.insert("7:0:4".to_string(), content[0..4].to_vec().into());
@@ -2345,7 +2341,7 @@ fn read_at_or_past_eof_returns_empty() {
     // offset < file_size (in bounds) must NOT be served as EOF: it
     // proceeds to `read_data`, which fails here because `bare_service`
     // has no torrent service. This asserts the guard does not over-fire.
-    svc.read_identities.insert(ino, test_identity(0, 1));
+    svc.namespace.bind_read_identity(ino, test_identity(0, 1));
     let err = match svc.read(ino, 15, 4096) {
         Err(e) => e,
         Ok(_) => panic!("in-bounds read must not be served as Ready"),
@@ -2799,8 +2795,10 @@ fn service_with_database(db: Database) -> FsService {
     let metrics = Arc::new(Metrics::new());
     let torrent_service = TorrentService::new(db_arc.clone(), None);
     let content_versions = torrent_service.content_versions();
+    let inode_mgr = InodeManager::new(Duration::from_secs(0));
+    let namespace = NamespaceState::new(inode_mgr.inodes.revision());
     FsService {
-        inode_mgr: InodeManager::new(Duration::from_secs(0)),
+        inode_mgr,
         db: Some(db_arc.clone()),
         torrent_service: Some(torrent_service),
         processing_torrents: Arc::new(Mutex::new(HashMap::new())),
@@ -2813,17 +2811,13 @@ fn service_with_database(db: Database) -> FsService {
         metrics,
         notifier: Arc::new(OnceLock::new()),
         data_readdir_cache: None,
-        pending_projection_evictions: Arc::new(Mutex::new(Vec::new())),
-        metadata_index: None,
-        metadata_generation: 0,
-        read_identities: HashMap::new(),
+        namespace,
         cancelled_reads: Arc::new(Mutex::new(Vec::new())),
         content_versions,
         read_cancel_sink: Arc::new(OnceLock::new()),
         buffered_torrents: HashMap::new(),
         open_rejected: HashSet::new(),
         rejected_metadata: Vec::new(),
-        pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
     }
 }
 
@@ -2840,8 +2834,10 @@ fn service_with_download() -> (FsService, tempfile::TempDir) {
     let metrics = Arc::new(Metrics::new());
     let torrent_service = TorrentService::new(db_arc.clone(), Some(download_service.clone()));
     let content_versions = torrent_service.content_versions();
+    let inode_mgr = InodeManager::new(Duration::from_secs(0));
+    let namespace = NamespaceState::new(inode_mgr.inodes.revision());
     let svc = FsService {
-        inode_mgr: InodeManager::new(Duration::from_secs(0)),
+        inode_mgr,
         db: Some(db_arc.clone()),
         torrent_service: Some(torrent_service),
         processing_torrents: Arc::new(Mutex::new(HashMap::new())),
@@ -2854,17 +2850,13 @@ fn service_with_download() -> (FsService, tempfile::TempDir) {
         metrics,
         notifier: Arc::new(OnceLock::new()),
         data_readdir_cache: None,
-        pending_projection_evictions: Arc::new(Mutex::new(Vec::new())),
-        metadata_index: None,
-        metadata_generation: 0,
-        read_identities: HashMap::new(),
+        namespace,
         cancelled_reads: Arc::new(Mutex::new(Vec::new())),
         content_versions,
         read_cancel_sink: Arc::new(OnceLock::new()),
         buffered_torrents: HashMap::new(),
         open_rejected: HashSet::new(),
         rejected_metadata: Vec::new(),
-        pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
     };
     (svc, cache_dir)
 }
@@ -5731,8 +5723,10 @@ fn release_propagates_db_write_failure_as_eio() {
     let metrics = Arc::new(Metrics::new());
     let torrent_service = TorrentService::new(db_arc.clone(), None);
     let content_versions = torrent_service.content_versions();
+    let inode_mgr = InodeManager::new(Duration::from_secs(0));
+    let namespace = NamespaceState::new(inode_mgr.inodes.revision());
     let mut svc = FsService {
-        inode_mgr: InodeManager::new(Duration::from_secs(0)),
+        inode_mgr,
         db: Some(db_arc.clone()),
         torrent_service: Some(torrent_service),
         processing_torrents: Arc::new(Mutex::new(HashMap::new())),
@@ -5745,17 +5739,13 @@ fn release_propagates_db_write_failure_as_eio() {
         metrics,
         notifier: Arc::new(OnceLock::new()),
         data_readdir_cache: None,
-        pending_projection_evictions: Arc::new(Mutex::new(Vec::new())),
-        metadata_index: None,
-        metadata_generation: 0,
-        read_identities: HashMap::new(),
+        namespace,
         cancelled_reads: Arc::new(Mutex::new(Vec::new())),
         content_versions,
         read_cancel_sink: Arc::new(OnceLock::new()),
         buffered_torrents: HashMap::new(),
         open_rejected: HashSet::new(),
         rejected_metadata: Vec::new(),
-        pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
     };
 
     let (ino, fh) = create_torrent_file(&mut svc, "full.torrent");
@@ -6575,8 +6565,10 @@ fn sync_empty_read_defers_to_download_path() {
     let metrics = Arc::new(Metrics::new());
     let torrent_service = TorrentService::new(db_arc.clone(), Some(download_service.clone()));
     let content_versions = torrent_service.content_versions();
+    let inode_mgr = InodeManager::new(Duration::from_secs(0));
+    let namespace = NamespaceState::new(inode_mgr.inodes.revision());
     let mut svc = FsService {
-        inode_mgr: InodeManager::new(Duration::from_secs(0)),
+        inode_mgr,
         db: Some(db_arc.clone()),
         torrent_service: Some(torrent_service),
         processing_torrents: Arc::new(Mutex::new(HashMap::new())),
@@ -6589,17 +6581,13 @@ fn sync_empty_read_defers_to_download_path() {
         metrics,
         notifier: Arc::new(OnceLock::new()),
         data_readdir_cache: None,
-        pending_projection_evictions: Arc::new(Mutex::new(Vec::new())),
-        metadata_index: None,
-        metadata_generation: 0,
-        read_identities: HashMap::new(),
+        namespace,
         cancelled_reads: Arc::new(Mutex::new(Vec::new())),
         content_versions,
         read_cancel_sink: Arc::new(OnceLock::new()),
         buffered_torrents: HashMap::new(),
         open_rejected: HashSet::new(),
         rejected_metadata: Vec::new(),
-        pending_index_cache: Arc::new(Mutex::new(PendingIndexCache::new())),
     };
 
     // `offset == file_size` (16) → `pieces_on_disk` says "empty range"
@@ -7016,7 +7004,7 @@ fn drain_drops_the_temporary_projection_without_a_readdir() {
             .persist_torrent(&bytes, "", "race.torrent")
             .expect("persist"),
     );
-    svc.pending_projection_evictions.lock().unwrap().push(key);
+    svc.namespace.queue_projection_eviction(key);
     svc.processing_torrents.lock().unwrap().clear();
 
     // Any dispatch request drains; this one is not a readdir.
@@ -7137,7 +7125,7 @@ fn pending_root_keeps_resolving_children_after_the_eviction_drain() {
         .persist_torrent(&bytes, "", "race.torrent")
         .expect("persist");
     drop(persisted);
-    svc.pending_projection_evictions.lock().unwrap().push(key);
+    svc.namespace.queue_projection_eviction(key);
     svc.processing_torrents.lock().unwrap().clear();
 
     let after = svc
@@ -7192,10 +7180,8 @@ fn dispatch_drain_never_notifies_the_kernel() {
     // A row has landed for this key: the drain has real eviction work.
     let recorder = RecordingInvalidator::new();
     svc.notifier.set(Some(recorder.clone())).ok();
-    svc.pending_projection_evictions
-        .lock()
-        .unwrap()
-        .push(("".to_string(), "deferred.torrent".to_string()));
+    svc.namespace
+        .queue_projection_eviction(("".to_string(), "deferred.torrent".to_string()));
 
     // Run every dispatch entry point that drains the queue.
     svc.lookup(DATA_INO, "deferred.torrent").expect("lookup");
@@ -7599,4 +7585,43 @@ fn read_stats__torrent_root_renders_that_torrent() {
         text.contains("not available") || text.contains("not found"),
         "an unknown stats inode must degrade explicitly: {text}"
     );
+}
+
+/// The inode table's write interface owns cache invalidation, so callers no
+/// longer invalidate the metadata index by hand. An insert, a same-count
+/// rename and a removal must each be visible to the next lookup.
+#[test]
+fn inode_table_writes_invalidate_metadata_index_without_explicit_calls() {
+    let mut svc = bare_service();
+    assert!(svc.metadata_child(METADATA_INO, "sample.torrent").is_none());
+
+    let ino = NEXT_INO.fetch_add(1, Ordering::SeqCst);
+    svc.inode_mgr.inodes.insert(
+        ino,
+        InodeData::File {
+            parent: METADATA_INO,
+            name: "sample.torrent".to_string(),
+            data: Vec::new(),
+            unlinked: false,
+        },
+    );
+    assert_eq!(
+        svc.metadata_child(METADATA_INO, "sample.torrent"),
+        Some(ino)
+    );
+
+    let Some(InodeData::File { name, .. }) = svc.inode_mgr.inodes.get_mut(&ino) else {
+        panic!("sample inode must stay in the table");
+    };
+    *name = "renamed.torrent".to_string();
+    assert!(svc.metadata_child(METADATA_INO, "sample.torrent").is_none());
+    assert_eq!(
+        svc.metadata_child(METADATA_INO, "renamed.torrent"),
+        Some(ino)
+    );
+
+    svc.inode_mgr.inodes.remove(&ino);
+    assert!(svc
+        .metadata_child(METADATA_INO, "renamed.torrent")
+        .is_none());
 }
